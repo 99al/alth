@@ -150,13 +150,23 @@ test('does not save any IDs when one fails the single validation attempt', async
   } finally { cleanup(f); }
 });
 
-test('refuses activation unless the bot is verifiably a group admin', async () => {
+test('activation requires bot membership but not group-admin status', async () => {
   const f = makeFixture({ admins: [ADMIN_ID] });
   try {
     await f.command(`AddLock إضافة ${TARGET_ONE}`);
     await f.command('AddLock تفعيل');
+    assert.equal(f.store.get('AddLock', GROUP_ID).enabled, true);
+    assert.match(f.messages.at(-1).message, /AddLock مفعّل/u);
+  } finally { cleanup(f); }
+});
+
+test('refuses activation when the bot is not a group member', async () => {
+  const f = makeFixture({ participants: [ADMIN_ID, MEMBER_ID], admins: [ADMIN_ID] });
+  try {
+    await f.command(`AddLock إضافة ${TARGET_ONE}`);
+    await f.command('AddLock تفعيل');
     assert.equal(f.store.get('AddLock', GROUP_ID).enabled, false);
-    assert.match(f.messages.at(-1).message, /مشرف بالمجموعة/u);
+    assert.match(f.messages.at(-1).message, /غير موجود عضوًا/u);
   } finally { cleanup(f); }
 });
 
@@ -169,6 +179,42 @@ test('re-adds absent configured accounts after a member leaves, but ignores an e
     await f.handler.handleEvent(f.api, e);
     assert.deepEqual(f.added, [TARGET_ONE, TARGET_TWO]);
     assert.equal(f.store.get('AddLock', GROUP_ID).enabled, true);
+  } finally { cleanup(f); }
+});
+
+test('attempts to add configured accounts when the bot is a member but not an admin', async () => {
+  const f = makeFixture({ admins: [ADMIN_ID] });
+  try {
+    await configure(f);
+    await f.handler.handleEvent(f.api, f.event('non-admin-bot-leave-event'));
+    assert.deepEqual(f.added, [TARGET_ONE]);
+    assert.equal(f.store.get('AddLock', GROUP_ID).enabled, true);
+    assert.equal(f.messages.filter(entry => entry.message.includes('ليس عضوًا')).length, 0);
+  } finally { cleanup(f); }
+});
+
+test('does not add accounts if the bot is no longer a member after activation', async () => {
+  const f = makeFixture({ admins: [ADMIN_ID] });
+  try {
+    await configure(f);
+    f.participants.delete(BOT_ID);
+    await f.handler.handleEvent(f.api, f.event('bot-no-longer-member'));
+    assert.deepEqual(f.added, []);
+    assert.match(f.messages.at(-1).message, /غير موجود عضوًا/u);
+  } finally { cleanup(f); }
+});
+
+test('reports a permission refusal safely for a non-admin bot and deduplicates the event', async () => {
+  const f = makeFixture({ admins: [ADMIN_ID], addFailure: Object.assign(new Error('private detail'), { code: 403 }) });
+  try {
+    await configure(f);
+    const event = f.event('non-admin-permission-refusal');
+    await f.handler.handleEvent(f.api, event);
+    await f.handler.handleEvent(f.api, event);
+    assert.deepEqual(f.added, [TARGET_ONE]);
+    assert.match(f.messages.at(-1).message, /صلاحية/u);
+    assert.doesNotMatch(f.messages.at(-1).message, /private detail/u);
+    assert.equal(f.store.get('AddLock', GROUP_ID).processedEvents.length, 1);
   } finally { cleanup(f); }
 });
 

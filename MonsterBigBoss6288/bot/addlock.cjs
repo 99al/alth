@@ -189,8 +189,7 @@ function createAddLockHandler({ store, now = Date.now } = {}) {
       botID,
       participantIDs,
       adminIDs,
-      botIsMember: Boolean(botID && participantIDs.includes(botID)),
-      botIsAdmin: Boolean(botID && adminIDs.includes(botID))
+      botIsMember: Boolean(botID && participantIDs.includes(botID))
     };
   }
 
@@ -295,8 +294,8 @@ function createAddLockHandler({ store, now = Date.now } = {}) {
         await send(api, threadID, '❌ أضف حسابًا واحدًا على الأقل أولًا: AddLock إضافة <ID>.');
         return true;
       }
-      if (!context.botIsMember || !context.botIsAdmin) {
-        await send(api, threadID, '❌ لم أفعّل AddLock: تعذر تأكيد أن البوت عضو ومشرف بالمجموعة؛ اجعل البوت مشرفًا ثم أعد الأمر.');
+      if (!context.botIsMember) {
+        await send(api, threadID, '❌ لم أفعّل AddLock: البوت غير موجود عضوًا بالمجموعة؛ أضفه للمجموعة ثم أعد الأمر.');
         return true;
       }
       try { writeState(threadID, { ...state, enabled: true }); }
@@ -354,9 +353,8 @@ function createAddLockHandler({ store, now = Date.now } = {}) {
     }
     if (!isGroupThread(event, info)) return;
     const participants = new Set(getThreadInfoIDs(info, 'participantIDs', 'participantIds'));
-    const admins = new Set(getThreadInfoIDs(info, 'adminIDs', 'adminIds'));
-    if (!botID || !participants.has(botID) || !admins.has(botID)) {
-      await send(api, threadID, '❌ فشل AddLock: البوت ليس عضوًا/مشرفًا مؤكدًا بالمجموعة، لذلك لم يحاول إضافة الحسابات.');
+    if (!botID || !participants.has(botID)) {
+      await send(api, threadID, '❌ فشل AddLock: البوت غير موجود عضوًا مؤكدًا بالمجموعة، لذلك لم يحاول إضافة الحسابات.');
       return;
     }
     if (typeof api.addUserToGroup !== 'function') {
