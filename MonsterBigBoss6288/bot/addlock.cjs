@@ -193,8 +193,10 @@ function createAddLockHandler({ store, now = Date.now } = {}) {
     };
   }
 
-  function authorized(senderID, adminIDs) {
-    return validUserID(senderID) && Array.isArray(adminIDs) && adminIDs.includes(String(senderID));
+  function authorized(senderID, isAdmin) {
+    if (!validUserID(senderID) || typeof isAdmin !== 'function') return false;
+    try { return isAdmin(String(senderID)) === true; }
+    catch { return false; }
   }
 
   async function respondContextError(api, threadID, error) {
@@ -207,15 +209,12 @@ function createAddLockHandler({ store, now = Date.now } = {}) {
     const parsed = parseAddLockCommand(event && event.body);
     if (!parsed) return false;
     const threadID = String(event && event.threadID || '');
+    const senderID = String(event && (event.senderID || event.author) || '');
+    if (!authorized(senderID, options.isAdmin)) return true;
     const suppliedBotID = options.getBotAccountID;
     const context = await getGroupContext(api, event, suppliedBotID);
     if (context.error) {
       await respondContextError(api, threadID, context.error);
-      return true;
-    }
-    const senderID = String(event && (event.senderID || event.author) || '');
-    if (!authorized(senderID, context.adminIDs)) {
-      await send(api, threadID, '❌ هذا الأمر متاح للمشرفين المخوّلين فقط.');
       return true;
     }
 
