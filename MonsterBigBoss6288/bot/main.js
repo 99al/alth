@@ -31,8 +31,6 @@ function loadAdmins(configPath = path.join(__dirname, 'admins-config.json')) {
 }
 
 const commandRegistry = new Map();
-const { createAddLockHandler } = require('./addlock.cjs');
-const addLockHandler = createAddLockHandler({ store: require('./command-state.cjs').defaultStore });
 
 // ─── عداد الرسائل لكل جروب ───
 // كل 568 رسالة يتفاعل البوت
@@ -156,10 +154,6 @@ async function handleMessage(api, event, dependencies = {}) {
   const senderID = String(
     event.senderID || ''
   );
-  const addLockRuntime = dependencies.addLockHandler ||
-    (typeof addLockHandler === 'undefined' ? null : addLockHandler);
-  if (addLockRuntime && typeof addLockRuntime.handleCommand === 'function' &&
-      await addLockRuntime.handleCommand(api, event, { isAdmin: canAdmin })) return;
 
   // إدارة المشرفين بالأيدي قبل متابعة جريد، العداد، الردود والتفاعلات.
   if (adminCommands && typeof adminCommands.handle === 'function' &&
@@ -584,19 +578,7 @@ function stopNmCommand() {
 }
 
 // ─── معالجة الأحداث العامة ───
-function handleEvent(api, event, dependencies = {}) {
-  const addLockRuntime = dependencies.addLockHandler ||
-    (typeof addLockHandler === 'undefined' ? null : addLockHandler);
-  try {
-    if (addLockRuntime && typeof addLockRuntime.handleEvent === 'function') {
-      const addLockResult = addLockRuntime.handleEvent(api, event);
-      if (addLockResult && typeof addLockResult.catch === 'function') {
-        addLockResult.catch(() => console.error('[AddLock] تعذر معالجة حدث المجموعة.'));
-      }
-    }
-  } catch {
-    console.error('[AddLock] تعذر معالجة حدث المجموعة.');
-  }
+function handleEvent(api, event) {
   const command = commandRegistry.get('كاتش');
   if (!command || !event) return;
   try {
