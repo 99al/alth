@@ -11,7 +11,7 @@
     "test": "node admin-management.test.cjs && node admin-id-commands.test.cjs && node command-list-access.test.cjs && node delayed-send-message.test.cjs && node security.test.cjs && node name-loop-routing.test.cjs && node name-loop-katch.test.cjs && node nm-command.test.cjs && node mc-command.test.cjs && node auth-routes.test.cjs && node persistent-commands.test.cjs && node jareed-recipients.test.cjs && node jareed-followup.test.cjs"
   },
   "dependencies": {
-    "@dongdev/fca-unofficial": "4.0.3",
+    "@dongdev/fca-unofficial": "file:vendor/fca-unofficial-4.0.3.tgz",
     "express": "^4.18.2"
   }
 }
