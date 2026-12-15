@@ -9,7 +9,10 @@
           "include": ["."]
         }
       ],
-      "commands": ["npm ci --prefix MonsterBigBoss6288/bot --no-audit --no-fund"]
+      "commands": [
+        "npm ci --prefix MonsterBigBoss6288/bot --no-audit --no-fund",
+        "mkdir -p /app/node_modules"
+      ]
     }
   }
 }
