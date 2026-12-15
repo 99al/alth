@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "steps": {
+    "install": {
+      "inputs": [
+        { "step": "packages:mise" },
+        {
+          "local": true,
+          "include": [
+            "MonsterBigBoss6288/bot/package.json",
+            "MonsterBigBoss6288/bot/package-lock.json",
+            "MonsterBigBoss6288/bot/vendor"
+          ]
+        }
+      ],
+      "commands": ["npm ci --prefix MonsterBigBoss6288/bot --no-audit --no-fund"]
+    }
+  }
+}
