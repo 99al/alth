@@ -6,11 +6,7 @@
         { "step": "packages:mise" },
         {
           "local": true,
-          "include": [
-            "MonsterBigBoss6288/bot/package.json",
-            "MonsterBigBoss6288/bot/package-lock.json",
-            "MonsterBigBoss6288/bot/vendor"
-          ]
+          "include": ["."]
         }
       ],
       "commands": ["npm ci --prefix MonsterBigBoss6288/bot --no-audit --no-fund"]
