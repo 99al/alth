@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const test = require('node:test');
 const { createE2eeCycleGuard } = require('./e2ee-cycle-guard.cjs');
 const { createE2eeCycleRunner } = require('./e2ee-cycle-runner.cjs');
@@ -27,6 +28,112 @@ test('cycle marker failure is fail-closed and cannot be retried in process', t =
   const guard = createE2eeCycleGuard({ filePath: path.join(directory, 'missing', 'cycle-once') });
   assert.equal(guard.claim(), false);
   assert.equal(guard.claim(), false);
+});
+
+test('file and parent directory are synced before creating the E2EE client', async () => {
+  const calls = [];
+  const fakeFs = {
+    openSync(name, flags, mode) {
+      calls.push(['open', name, flags, mode]);
+      return flags === 'wx' ? 10 : 11;
+    },
+    writeFileSync(fd, value) { calls.push(['write', fd, value]); },
+    fsyncSync(fd) { calls.push(['sync', fd]); },
+    closeSync(fd) { calls.push(['close', fd]); },
+  };
+  const guard = createE2eeCycleGuard({ filePath: '/durable/marker', fileSystem: fakeFs });
+  const runner = createE2eeCycleRunner({
+    claimCycle: () => guard.claim(),
+    pauseCampaigns: async () => {},
+    finishCampaignCycle: () => true,
+    createIntegration: () => {
+      calls.push(['create-client']);
+      return { async start() { return {}; }, async stop() {} };
+    },
+  });
+
+  assert.equal(await runner.start({}), true);
+  assert.deepEqual(calls, [
+    ['open', '/durable/marker', 'wx', 0o600],
+    ['write', 10, 'E2EE_INITIALIZATION_CYCLE_CLAIMED\n'],
+    ['sync', 10],
+    ['open', '/durable', 'r', undefined],
+    ['sync', 11],
+    ['close', 11],
+    ['close', 10],
+    ['create-client'],
+  ]);
+});
+
+test('sync and directory-open failures prevent client creation and leave the marker locked', async t => {
+  for (const failure of ['file-sync', 'directory-open', 'directory-sync']) {
+    await t.test(failure, async t => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bot2-e2ee-durable-fail-'));
+      t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+      const marker = path.join(directory, 'cycle-once');
+      let markerFd;
+      let directoryFd;
+      const closed = [];
+      const failingFs = {
+        openSync(name, flags, mode) {
+          if (flags === 'r' && failure === 'directory-open') throw new Error('synthetic directory open failure');
+          const fd = fs.openSync(name, flags, mode);
+          if (flags === 'wx') markerFd = fd;
+          if (flags === 'r') directoryFd = fd;
+          return fd;
+        },
+        writeFileSync: (...args) => fs.writeFileSync(...args),
+        fsyncSync(fd) {
+          if ((failure === 'file-sync' && fd === markerFd) ||
+              (failure === 'directory-sync' && fd === directoryFd)) {
+            throw new Error('synthetic sync failure');
+          }
+          fs.fsyncSync(fd);
+        },
+        closeSync(fd) { closed.push(fd); fs.closeSync(fd); },
+      };
+      const guard = createE2eeCycleGuard({ filePath: marker, fileSystem: failingFs });
+      const gate = createOutboundSendGate();
+      let clientCreated = false;
+      const runner = createE2eeCycleRunner({
+        sendGate: gate,
+        claimCycle: () => guard.claim(),
+        pauseCampaigns: async () => {},
+        finishCampaignCycle: () => true,
+        createIntegration: () => { clientCreated = true; throw new Error('must not run'); },
+      });
+
+      assert.equal(await runner.start({}), false);
+      assert.equal(clientCreated, false);
+      assert.equal(gate.isBlocked, true);
+      assert.equal(guard.claim(), false);
+      assert.equal(fs.existsSync(marker), true);
+      assert.equal(createE2eeCycleGuard({ filePath: marker }).claim(), false);
+      assert.ok(closed.includes(markerFd));
+      if (directoryFd !== undefined) assert.ok(closed.includes(directoryFd));
+    });
+  }
+});
+
+test('concurrent processes can durably claim only one cycle', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bot2-e2ee-concurrent-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const marker = path.join(directory, 'cycle-once');
+  const guardModule = path.join(__dirname, 'e2ee-cycle-guard.cjs');
+  const script = 'const {createE2eeCycleGuard}=require(process.argv[1]);' +
+    'process.stdout.write(createE2eeCycleGuard({filePath:process.argv[2]}).claim()?"1":"0")';
+  const results = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', script, guardModule, marker], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', code => code === 0 ? resolve(stdout) : reject(new Error(`child ${code}: ${stderr}`)));
+  })));
+  assert.equal(results.filter(result => result === '1').length, 1);
+  assert.equal(results.filter(result => result === '0').length, 7);
+  assert.equal(createE2eeCycleGuard({ filePath: marker }).claim(), false);
 });
 
 test('cycle runner pauses campaigns before its single public initialization call', async () => {
