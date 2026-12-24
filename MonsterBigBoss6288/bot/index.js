@@ -5,6 +5,7 @@ const { loginPromiseApi } = require('./fca-login.cjs');
 const { installDelayedSendMessage } = require('./delayed-send-message.cjs');
 const { createMqttSendRecovery, stopMqttListener } = require('./mqtt-recovery.cjs');
 const privateChatDiagnostics = require('./private-chat-diagnostics.cjs');
+const { createE2eeIntegration, createInboundMessageDeduper } = require('./e2ee-integration.cjs');
 
 function prepareFcaRuntimeConfig() {
   const configPath = path.join(process.cwd(), 'fca-config.json');
@@ -57,7 +58,7 @@ function prepareFcaRuntimeConfig() {
 prepareFcaRuntimeConfig();
 
 const express = require('express');
-const login = require('@dongdev/fca-unofficial');
+const login = require('@vangbanlanhat/fca-unofficial');
 const {
   loadCommands,
   handleMessage,
@@ -83,48 +84,8 @@ function stopNmTimers() {
 }
 
 function verifyFcaRuntime() {
-  if (
-    typeof login !== 'function' ||
-    !login.defaultConfig ||
-    typeof login.defaultConfig !== 'object' ||
-    !login.defaultConfig.checkUpdate ||
-    typeof login.defaultConfig.checkUpdate !== 'object' ||
-    typeof login.loadConfig !== 'function'
-  ) {
-    throw new Error('Incompatible @dongdev/fca-unofficial CommonJS API');
-  }
-
-  login.defaultConfig.autoLogin = false;
-  login.defaultConfig.autoUpdate = false;
-  login.defaultConfig.checkUpdate.enabled = false;
-  login.defaultConfig.checkUpdate.install = false;
-  const loadedConfig = login.loadConfig();
-  const config = loadedConfig && loadedConfig.config;
-  if (
-    !config ||
-    typeof config !== 'object' ||
-    Array.isArray(config) ||
-    !config.checkUpdate ||
-    typeof config.checkUpdate !== 'object' ||
-    Array.isArray(config.checkUpdate)
-  ) {
-    throw new Error('Unable to verify FCA runtime settings');
-  }
-
-  const cachedConfig = global.fca && global.fca.config;
-  if (
-    config.autoLogin !== false ||
-    config.autoUpdate !== false ||
-    config.checkUpdate.enabled !== false ||
-    config.checkUpdate.install !== false ||
-    (cachedConfig && (
-      cachedConfig.autoLogin !== false ||
-      cachedConfig.autoUpdate !== false ||
-      cachedConfig.checkUpdate?.enabled !== false ||
-      cachedConfig.checkUpdate?.install !== false
-    ))
-  ) {
-    throw new Error('FCA runtime settings were not applied before module initialization');
+  if (typeof login !== 'function') {
+    throw new Error('Incompatible @vangbanlanhat/fca-unofficial CommonJS API');
   }
 }
 
@@ -267,6 +228,8 @@ let appstateSaverInterval = null;
 let memorySweeperInterval = null;
 let listenerErrorCount = 0;
 let lastReconnectRequest = 0;
+let e2eeIntegration = null;
+const inboundMessageDeduper = createInboundMessageDeduper();
 
 const privateAdminControlHandler = typeof configurePrivateAdminControl === 'function' ? configurePrivateAdminControl({
   getStatus: () => ({
@@ -322,6 +285,51 @@ function handleBotSendError(error) {
     console.error('[الث] فشل sendMessage بسبب تعذر اتصال النقل أو انتهاء المهلة.');
   } else {
     console.error('[الث] فشل sendMessage؛ حُجبت التفاصيل ولم يُصنّف كتعطل نقل.');
+  }
+}
+
+function startE2eeForBot(api) {
+  if (process.env.BOT2_E2EE_ENABLED !== 'true') return false;
+
+  const integration = createE2eeIntegration({
+    api,
+    onError(stage) {
+      if (stage === 'start') {
+        console.error('[الث] تعذر تشغيل قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
+      } else if (stage === 'message') {
+        console.error('[الث] تعذر معالجة رسالة E2EE؛ يستمر مستمع FCA دون تغيير.');
+      } else {
+        console.error('[الث] تعذر تنفيذ خطوة في قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
+      }
+    },
+    onMessage: async (event, secureApi) => {
+      if (isRestarting || botApi !== api) return;
+      if (inboundMessageDeduper.isDuplicate(event.messageID, event.body)) return;
+      await handleMessage(secureApi, event, {
+        privateAdminControl: privateAdminControlHandler,
+        botAccountID: botUserID,
+        isBotPaused: isBotControlPaused
+      });
+    }
+  });
+
+  e2eeIntegration = integration;
+  integration.start().then(client => {
+    if (!client || isRestarting || botApi !== api) return integration.stop();
+    console.log('[الث] قناة رسائل E2EE جاهزة؛ تُعالج الرسائل النصية المشفرة فقط.');
+  }).catch(() => {
+    if (e2eeIntegration === integration) e2eeIntegration = null;
+  });
+  return true;
+}
+
+async function stopE2eeIntegration(integration) {
+  if (!integration) return false;
+  try {
+    return await integration.stop();
+  } catch {
+    console.error('[الث] تعذر إيقاف قناة E2EE؛ تبقى تفاصيل الخطأ محجوبة.');
+    return false;
   }
 }
 
@@ -613,7 +621,9 @@ async function shutdownForPlatformSignal(signal) {
   pausePersistentCommands();
   stopNmTimers();
   const listenerToStop = msgEmitter;
+  const e2eeToStop = e2eeIntegration;
   msgEmitter = null;
+  e2eeIntegration = null;
   if (heartbeatInterval) clearInterval(heartbeatInterval);
   if (appstateSaverInterval) clearInterval(appstateSaverInterval);
   if (memorySweeperInterval) clearInterval(memorySweeperInterval);
@@ -623,7 +633,10 @@ async function shutdownForPlatformSignal(signal) {
   let cleanupTimeout;
   try {
     await Promise.race([
-      stopMqttListener(listenerToStop),
+      Promise.all([
+        stopMqttListener(listenerToStop),
+        stopE2eeIntegration(e2eeToStop)
+      ]),
       new Promise(resolve => { cleanupTimeout = setTimeout(resolve, 8000); })
     ]);
   } catch {
@@ -802,6 +815,7 @@ function startBot() {
       }
 
       startListening(api);
+      startE2eeForBot(api);
 
       startHeartbeat(api);
 
@@ -907,15 +921,17 @@ async function startListening(api) {
           type === 'message' ||
           type === 'message_reply'
         ) {
-          handleMessage(
-            api,
-            event,
-            {
-              privateAdminControl: privateAdminControlHandler,
-              botAccountID: botUserID,
-              isBotPaused: isBotControlPaused
-            }
-          );
+          if (!inboundMessageDeduper.isDuplicate(event.messageID, event.body)) {
+            handleMessage(
+              api,
+              event,
+              {
+                privateAdminControl: privateAdminControlHandler,
+                botAccountID: botUserID,
+                isBotPaused: isBotControlPaused
+              }
+            );
+          }
         } else {
           handleEvent(
             api,
@@ -1002,7 +1018,9 @@ function scheduleRestart(delay) {
   } catch (e) {}
 
   const listenerToStop = msgEmitter;
+  const e2eeToStop = e2eeIntegration;
   msgEmitter = null;
+  e2eeIntegration = null;
   botApi = null;
 
   writeBotState(false);
@@ -1022,7 +1040,10 @@ function scheduleRestart(delay) {
     `[الث] ⏳ إعادة الاتصال بعد ${actualDelay / 1000}ث (محاولة ${reconnectAttempts})`
   );
 
-  return stopMqttListener(listenerToStop).then(() => {
+  return Promise.all([
+    stopMqttListener(listenerToStop),
+    stopE2eeIntegration(e2eeToStop)
+  ]).then(() => {
     setTimeout(() => {
       isRestarting = false;
       startBot();

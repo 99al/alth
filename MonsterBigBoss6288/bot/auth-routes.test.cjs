@@ -67,23 +67,11 @@ function loadAppWithStubs() {
   const testCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'alth-auth-routes-'));
   process.chdir(testCwd);
   const fcaLogin = function fcaLoginStub() { throw new Error('test stub must not log in'); };
-  fcaLogin.defaultConfig = {
-    autoLogin: true,
-    autoUpdate: true,
-    checkUpdate: { enabled: true, install: true },
-  };
-  fcaLogin.loadConfig = () => ({
-    config: {
-      autoLogin: false,
-      autoUpdate: false,
-      checkUpdate: { enabled: false, install: false },
-    },
-  });
   global.setTimeout = () => ({ unref() {} });
   global.setInterval = () => ({ unref() {} });
   Module._load = function (request, parent, isMain) {
     if (request === 'express') return express;
-    if (request === '@dongdev/fca-unofficial') return fcaLogin;
+    if (request === '@vangbanlanhat/fca-unofficial') return fcaLogin;
     if (request === './main' && parent && parent.filename === indexPath) {
       return { loadCommands() {}, handleMessage() {}, handleEvent() {}, commands: new Map() };
     }
@@ -138,9 +126,7 @@ async function dispatch(routes, method, routePath, options = {}) {
 test('admin page and auth routes preserve origin, cookie, rate-limit, and sanitization requirements', async () => {
   await withTestConfig(async () => {
     const { routes, errorHandlers, fcaLogin } = loadAppWithStubs();
-    assert.equal(fcaLogin.defaultConfig.autoLogin, false, 'library auto-login is explicitly disabled');
-    assert.equal(fcaLogin.defaultConfig.checkUpdate.enabled, false, 'library update checks are disabled');
-    assert.equal(fcaLogin.defaultConfig.checkUpdate.install, false, 'library self-install is disabled');
+    assert.equal(typeof fcaLogin, 'function', 'the pinned FCA package exposes a CommonJS login function');
     const origin = process.env.DASHBOARD_ORIGIN;
     const password = process.env.DASHBOARD_PASSWORD;
     const marker = `not-a-real-password-${crypto.randomBytes(12).toString('hex')}`;
@@ -266,8 +252,8 @@ test('admin page and auth routes preserve origin, cookie, rate-limit, and saniti
   });
 });
 
-test('Promise FCA login extracts ctx.api using only synthetic credentials', async () => {
-  const expectedApi = Object.freeze({ listenMqtt() {} });
+test('Promise FCA login wrapper keeps compatibility with a context containing api', async () => {
+  const expectedApi = Object.freeze({ listenMqtt() {}, sendMessage() {} });
   const expectedContext = Object.freeze({ api: expectedApi, lastSeqId: 'synthetic-sequence' });
   const credentials = Object.freeze({
     appState: Object.freeze([{ key: 'synthetic-test-cookie', value: 'synthetic-only' }]),
