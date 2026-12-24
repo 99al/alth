@@ -179,6 +179,90 @@ test('جريد restores a saved schedule and manual stop prevents it from return
   t.after(() => afterManualStop.pauseAll());
 });
 
+test('Bot 2 resumePersistentCommands leaves a saved legacy جريدة schedule inactive while E2EE is enabled', () => {
+  const statePath = path.join(os.tmpdir(), `alth-bot2-legacy-resume-${process.pid}`, 'state.json');
+  const env = {
+    ...process.env,
+    NODE_ENV: 'test',
+    BOT_COMMAND_PROFILE: 'second',
+    BOT2_E2EE_ENABLED: 'true',
+    ALTH_COMMAND_STATE_PATH: statePath,
+  };
+  const script = [
+    "const { loadCommands, commands, resumePersistentCommands } = require('./main');",
+    "const { defaultStore } = require('./command-state.cjs');",
+    "loadCommands();",
+    "defaultStore.set('جريد', '123456789', { minSeconds: 1, maxSeconds: 1, message: 'محاكاة محلية فقط' });",
+    "const messages = [];",
+    "const resumed = resumePersistentCommands({ sendMessage: async (message, threadID) => messages.push({ message, threadID }) });",
+    "process.stdout.write('LEGACY_RESUME_RESULT:' + JSON.stringify({ resumed, saved: Boolean(defaultStore.get('جريد', '123456789')), messages }));",
+    "commands.get('جريدة').pauseAll();",
+  ].join('\n');
+  const output = execFileSync(process.execPath, ['-e', script], { cwd: __dirname, env, encoding: 'utf8' });
+  const match = output.match(/LEGACY_RESUME_RESULT:(\{[^\n]+\})/);
+  assert.ok(match, 'child process reports the legacy resume result');
+  const result = JSON.parse(match[1]);
+  assert.equal(result.resumed, 0);
+  assert.equal(result.saved, true, 'the old record is retained for deliberate review');
+  assert.deepEqual(result.messages, [], 'startup does not send the saved message');
+});
+
+test('Bot 2 legacy resume requires preview and confirmation, and E2EE-cycle pause waits for an in-flight send', async t => {
+  const previousProfile = process.env.BOT_COMMAND_PROFILE;
+  const previousE2ee = process.env.BOT2_E2EE_ENABLED;
+  process.env.BOT_COMMAND_PROFILE = 'second';
+  process.env.BOT2_E2EE_ENABLED = 'true';
+  const threadID = 'thread-bot2-legacy-e2ee-resume';
+  const command = fresh('./Commands/جريد.js');
+  command.pauseAll();
+  commandState.set('جريد', threadID, { minSeconds: 10, maxSeconds: 20, message: 'رسالة محاكاة', recipients: [{ threadID: 'recipient-mock', name: 'مستلم محاكاة' }], targetType: 'private' });
+  const { api, calls } = makeApi();
+  let finishSend;
+  let attempts = 0;
+  t.after(() => {
+    command.pauseAll();
+    try { commandState.remove('جريد', threadID); } catch {}
+    if (finishSend) finishSend();
+    if (previousProfile === undefined) delete process.env.BOT_COMMAND_PROFILE;
+    else process.env.BOT_COMMAND_PROFILE = previousProfile;
+    if (previousE2ee === undefined) delete process.env.BOT2_E2EE_ENABLED;
+    else process.env.BOT2_E2EE_ENABLED = previousE2ee;
+  });
+
+  assert.equal(command.resumeAll(api), 0, 'even direct resumeAll cannot start a legacy schedule under Bot 2 E2EE');
+  await command.execute(api, { body: 'جريدة 10 20 رسالة جديدة', threadID });
+  assert.equal(await command.pauseForE2eeCycle(), 0, 'typing a new legacy schedule command cannot restart its saved schedule');
+  command.finishE2eeCycle(true);
+  const preview = command.getSavedScheduleForE2eeResume(threadID);
+  assert.ok(preview);
+  command.finishE2eeCycle(true);
+  const started = command.resumeSavedScheduleE2EE(api, threadID, {
+    expectedSnapshot: preview.snapshot,
+    secureSendReady: true,
+    notificationThreadID: 'admin-private-mock',
+    sendCampaignMessage: async (message, recipientID) => {
+      attempts++;
+      assert.equal(message, 'رسالة محاكاة');
+      assert.equal(recipientID, 'recipient-mock');
+      await new Promise(resolve => { finishSend = resolve; });
+    }
+  });
+  assert.equal(started.ok, true);
+  await flushAsyncWork();
+  assert.equal(attempts, 1);
+  let pauseFinished = false;
+  const pendingPause = command.pauseForE2eeCycle().then(() => { pauseFinished = true; });
+  await flushAsyncWork();
+  assert.equal(pauseFinished, false, 'the E2EE cycle cannot proceed while an old send remains in flight');
+  finishSend();
+  await pendingPause;
+  assert.equal(pauseFinished, true);
+  assert.equal(attempts, 1, 'the paused legacy campaign does not schedule another send');
+  assert.equal(commandState.get('جريد', threadID).e2eeResume.attempts, 1);
+  assert.equal(calls.messages.length, 1, 'only a local-mock safety notice is sent; no campaign message is emitted');
+  assert.match(calls.messages[0].message, /جدول قديم محفوظ/u);
+});
+
 test('قروب and هويه resume saved protection after module reload, but manual stop deletes it', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const apiGroup = makeApi({ getThreadInfo: async () => ({ threadName: 'اسم قديم' }) });
@@ -311,6 +395,70 @@ test('dispatcher keeps the first-bot commands and routes renamed commands only i
   });
   await flushAsyncWork();
   assert.ok(helpApi.calls.messages.some(({ message }) => message.includes(runtimeProfile.jareed.commandName)));
+});
+
+test('Bot 2 legacy schedule preview is admin-only and confirmation starts only the exact reviewed snapshot', async t => {
+  const previousE2ee = process.env.BOT2_E2EE_ENABLED;
+  process.env.BOT2_E2EE_ENABLED = 'true';
+  t.after(() => {
+    if (previousE2ee === undefined) delete process.env.BOT2_E2EE_ENABLED;
+    else process.env.BOT2_E2EE_ENABLED = previousE2ee;
+  });
+  const { handleMessage, handleLegacyJareedResume } = fresh('./main');
+  const dispatched = [];
+  const preview = {
+    threadID: '123456789',
+    snapshot: '{"saved":"exact-snapshot"}',
+    message: 'النص المحفوظ كما هو',
+    recipients: [{ threadID: '987654321', name: 'مستلم الاختبار' }],
+    remainingAttempts: 720,
+    remainingMs: 24 * 60 * 60 * 1000,
+  };
+  const jareed = {
+    getSavedScheduleForE2eeResume(id) {
+      assert.equal(id, preview.threadID);
+      return preview;
+    },
+    resumeSavedScheduleE2EE(_api, id, options) {
+      dispatched.push({ id, options });
+      return { ok: true };
+    },
+  };
+  const { api, calls } = makeApi();
+  const dependencies = {
+    commands: new Map([['جريدة', jareed]]),
+    commandProfile: getBotCommandProfile({ BOT_COMMAND_PROFILE: 'second' }),
+    isAdmin: id => id === 'admin-mock',
+    isCommandEnabled: () => true,
+    remoteJareedHandler: { handle: async () => false },
+    e2eeEnabled: true,
+    legacyJareedResumeHandler: handleLegacyJareedResume,
+    secureSendReady: true,
+    sendCampaignMessage: async () => {},
+  };
+  const dm = { threadID: 'admin-mock', senderID: 'admin-mock', isGroup: false };
+
+  await handleMessage(api, { ...dm, senderID: 'unauthorized', body: 'جريدة استئناف قديم 123456789' }, dependencies);
+  assert.equal(calls.messages.length, 0, 'unauthorized senders receive no schedule details');
+
+  await handleMessage(api, { ...dm, body: 'جريدة استئناف قديم 123456789' }, dependencies);
+  assert.equal(dispatched.length, 0, 'preview alone does not resume or send');
+  assert.ok(calls.messages[0].message.includes('النص المحفوظ كما هو'));
+  assert.ok(calls.messages[0].message.includes('987654321'));
+
+  await handleMessage(api, { ...dm, body: 'جريدة استئناف قديم تأكيد 123456789' }, {
+    ...dependencies,
+    secureSendReady: false,
+  });
+  assert.equal(dispatched.length, 0, 'an unready secure channel cannot confirm');
+
+  await handleMessage(api, { ...dm, body: 'جريدة استئناف قديم تأكيد 123456789' }, dependencies);
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].id, '123456789');
+  assert.equal(dispatched[0].options.expectedSnapshot, preview.snapshot);
+  assert.equal(dispatched[0].options.secureSendReady, true);
+  assert.equal(dispatched[0].options.sendCampaignMessage, dependencies.sendCampaignMessage);
+  assert.ok(calls.messages.at(-1).message.includes('بدأ استئناف الجدول'));
 });
 
 test('second BOT_COMMAND_PROFILE loads nmm and جريدة as registered names without the first-bot spellings', () => {

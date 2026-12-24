@@ -1,0 +1,64 @@
+'use strict';
+
+function createE2eeCycleRunner({
+  claimCycle,
+  pauseCampaigns,
+  finishCampaignCycle,
+  createIntegration,
+  onReady = () => {},
+  onFailure = () => {},
+} = {}) {
+  if (typeof claimCycle !== 'function' || typeof pauseCampaigns !== 'function' ||
+      typeof finishCampaignCycle !== 'function' || typeof createIntegration !== 'function') {
+    throw new TypeError('E2EE cycle runner dependencies are required');
+  }
+
+  let attempted = false;
+
+  function fail(reason, integration) {
+    try { finishCampaignCycle(false); } catch {}
+    try { onFailure(reason); } catch {}
+    if (integration && typeof integration.stop === 'function') {
+      Promise.resolve().then(() => integration.stop()).catch(() => {});
+    }
+    return false;
+  }
+
+  async function start(api) {
+    if (attempted) return false;
+    attempted = true;
+
+    try {
+      await pauseCampaigns();
+    } catch {
+      return fail('campaign_pause_failed');
+    }
+
+    let claimed = false;
+    try { claimed = claimCycle() === true; } catch {}
+    if (!claimed) return fail('cycle_already_claimed');
+
+    let integration;
+    try {
+      integration = createIntegration(api);
+      if (!integration || typeof integration.start !== 'function' || typeof integration.stop !== 'function') {
+        return fail('integration_unavailable', integration);
+      }
+      const client = await integration.start();
+      if (!client) return fail('initialization_failed', integration);
+      const ready = await onReady(api, integration, client);
+      if (ready === false) return fail('readiness_rejected', integration);
+      try { finishCampaignCycle(true); } catch { return fail('campaign_gate_failed', integration); }
+      return true;
+    } catch {
+      return fail('initialization_failed', integration);
+    }
+  }
+
+  return Object.freeze({
+    start,
+    get attempted() { return attempted; },
+  });
+}
+
+module.exports = { createE2eeCycleRunner };

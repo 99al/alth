@@ -17,6 +17,12 @@ const MAX_RECIPIENTS = 10;
 const MAX_THREAD_RESULTS = 100;
 const PAGE_SIZE = 15;
 const THREAD_LIST_TIMEOUT_MS = 15000;
+const E2EE_RESUME_INTERVAL_MS = 2 * 60 * 1000;
+const E2EE_RESUME_MAX_DURATION_MS = 24 * 60 * 60 * 1000;
+const E2EE_RESUME_MAX_ATTEMPTS = 720;
+const LEGACY_RESUME_REQUIRES_E2EE = commandProfile.id === 'second' && process.env.BOT2_E2EE_ENABLED === 'true';
+const inFlightCampaignSends = new Set();
+let e2eeCyclePaused = LEGACY_RESUME_REQUIRES_E2EE;
 
 function sleep(ms, threadID) {
   return new Promise((resolve) => {
@@ -228,6 +234,13 @@ function getScheduleRecipients(schedule, controlThreadID) {
   }));
 }
 
+async function trackCampaignSend(send) {
+  const pending = Promise.resolve().then(send);
+  inFlightCampaignSends.add(pending);
+  try { return await pending; }
+  finally { inFlightCampaignSends.delete(pending); }
+}
+
 async function runSchedule(api, controlThreadID, schedule) {
   while (activeSchedules.get(controlThreadID) === schedule) {
     const delay = randomDelay(schedule.minSeconds, schedule.maxSeconds);
@@ -238,7 +251,7 @@ async function runSchedule(api, controlThreadID, schedule) {
     for (const recipient of recipients) {
       if (activeSchedules.get(controlThreadID) !== schedule) break;
       try {
-        await api.sendMessage(schedule.message, recipient.threadID);
+        await trackCampaignSend(() => api.sendMessage(schedule.message, recipient.threadID));
         sent++;
       } catch (error) {
         console.error(`[${commandName}] تعذر الإرسال إلى المستلم؛ لن تُعاد المحاولة له.`);
@@ -270,6 +283,138 @@ function startSchedule(api, threadID, schedule) {
   void runSchedule(api, threadID, schedule).catch(() => {
     console.error(`[${commandName}] توقفت الجدولة بسبب خطأ غير متوقع.`);
   });
+}
+
+function isValidE2eeResumePolicy(policy) {
+  return Boolean(policy && typeof policy === 'object' && !Array.isArray(policy) &&
+    policy.version === 1 && Number.isSafeInteger(policy.startedAt) &&
+    Number.isSafeInteger(policy.expiresAt) && policy.expiresAt > policy.startedAt &&
+    Number.isSafeInteger(policy.nextSendAt) && Number.isSafeInteger(policy.attempts) &&
+    policy.attempts >= 0 && policy.attempts <= E2EE_RESUME_MAX_ATTEMPTS &&
+    policy.stopped !== true);
+}
+
+function getSavedScheduleForE2eeResume(threadID) {
+  let schedule;
+  try { schedule = commandState.get(stateCommandName, String(threadID)); }
+  catch { return null; }
+  if (!isValidSavedSchedule(schedule) || activeSchedules.size > 0) return null;
+  if (schedule.e2eeResume && !isValidE2eeResumePolicy(schedule.e2eeResume)) return null;
+  const policy = schedule.e2eeResume || null;
+  if (policy && (Date.now() >= policy.expiresAt || policy.attempts >= E2EE_RESUME_MAX_ATTEMPTS)) return null;
+  return {
+    threadID: String(threadID),
+    message: schedule.message,
+    recipients: getScheduleRecipients(schedule, threadID),
+    minSeconds: schedule.minSeconds,
+    maxSeconds: schedule.maxSeconds,
+    remainingAttempts: policy ? E2EE_RESUME_MAX_ATTEMPTS - policy.attempts : E2EE_RESUME_MAX_ATTEMPTS,
+    remainingMs: policy ? Math.max(0, policy.expiresAt - Date.now()) : E2EE_RESUME_MAX_DURATION_MS,
+    snapshot: JSON.stringify(schedule),
+  };
+}
+
+function finishE2eeResume(entry, message, { removeState = true, stopPermanently = false } = {}) {
+  const threadID = String(entry.threadID);
+  if (activeSchedules.get(threadID) === entry) activeSchedules.delete(threadID);
+  cancelSleep(threadID);
+  if (stopPermanently && entry.schedule.e2eeResume) {
+    entry.schedule.e2eeResume = { ...entry.schedule.e2eeResume, stopped: true };
+    try { commandState.set(stateCommandName, threadID, entry.schedule); } catch {}
+  }
+  if (removeState) {
+    try { commandState.remove(stateCommandName, threadID); }
+    catch { console.error(`[${commandName}] تعذر حذف جدول الاستئناف المتوقف.`); }
+  }
+  if (message && entry.api && typeof entry.api.sendMessage === 'function') {
+    void Promise.resolve(entry.api.sendMessage(message, entry.notificationThreadID)).catch(() => {});
+  }
+}
+
+async function runE2eeResume(entry) {
+  const threadID = String(entry.threadID);
+  while (activeSchedules.get(threadID) === entry) {
+    const policy = entry.schedule.e2eeResume;
+    if (Date.now() >= policy.expiresAt || policy.attempts >= E2EE_RESUME_MAX_ATTEMPTS) {
+      finishE2eeResume(entry, '⏹️ انتهى استئناف «جريدة» عند حد 24 ساعة أو 720 محاولة.');
+      return;
+    }
+    const delay = Math.max(0, policy.nextSendAt - Date.now());
+    if (delay > 0) {
+      const elapsed = await sleep(delay, threadID);
+      if (!elapsed || activeSchedules.get(threadID) !== entry) return;
+    }
+    const recipients = getScheduleRecipients(entry.schedule, threadID);
+    for (const recipient of recipients) {
+      if (activeSchedules.get(threadID) !== entry) return;
+      const current = entry.schedule.e2eeResume;
+      if (Date.now() >= current.expiresAt || current.attempts >= E2EE_RESUME_MAX_ATTEMPTS) {
+        finishE2eeResume(entry, '⏹️ انتهى استئناف «جريدة» عند حد 24 ساعة أو 720 محاولة.');
+        return;
+      }
+      entry.schedule.e2eeResume = {
+        ...current,
+        attempts: current.attempts + 1,
+        nextSendAt: Date.now() + E2EE_RESUME_INTERVAL_MS,
+      };
+      try { commandState.set(stateCommandName, threadID, entry.schedule); }
+      catch {
+        finishE2eeResume(entry, '⏹️ توقّف استئناف «جريدة» لتعذّر حفظ المحاولة؛ لم تُرسل هذه المحاولة.', { removeState: false });
+        return;
+      }
+      try {
+        await trackCampaignSend(() => entry.sendCampaignMessage(entry.schedule.message, recipient.threadID));
+      } catch {
+        finishE2eeResume(entry, `⏹️ توقّف استئناف «جريدة» بعد تعذّر الإرسال المشفر إلى ${recipient.threadID}؛ لن أكرر المحاولة تلقائيًا.`, { stopPermanently: true });
+        return;
+      }
+      if (Date.now() >= entry.schedule.e2eeResume.expiresAt || entry.schedule.e2eeResume.attempts >= E2EE_RESUME_MAX_ATTEMPTS) {
+        finishE2eeResume(entry, '⏹️ انتهى استئناف «جريدة» عند حد 24 ساعة أو 720 محاولة.');
+        return;
+      }
+    }
+  }
+}
+
+function startE2eeResume(api, threadID, schedule, options) {
+  const now = Date.now();
+  const policy = schedule.e2eeResume || {
+    version: 1,
+    startedAt: now,
+    expiresAt: now + E2EE_RESUME_MAX_DURATION_MS,
+    nextSendAt: now,
+    attempts: 0,
+  };
+  if (!isValidE2eeResumePolicy(policy) || now >= policy.expiresAt || policy.attempts >= E2EE_RESUME_MAX_ATTEMPTS) return false;
+  const resumedSchedule = { ...schedule, e2eeResume: policy };
+  try { commandState.set(stateCommandName, String(threadID), resumedSchedule); }
+  catch { return false; }
+  const entry = {
+    api,
+    threadID: String(threadID),
+    notificationThreadID: String(options.notificationThreadID || threadID),
+    schedule: resumedSchedule,
+    sendCampaignMessage: options.sendCampaignMessage,
+  };
+  cancelSleep(threadID);
+  activeSchedules.set(String(threadID), entry);
+  void runE2eeResume(entry).catch(() => {
+    finishE2eeResume(entry, '⏹️ توقّف استئناف «جريدة» بسبب خطأ غير متوقع؛ راجع الحالة قبل المحاولة مجددًا.', { stopPermanently: true });
+  });
+  return true;
+}
+
+async function pauseForE2eeCycle() {
+  e2eeCyclePaused = true;
+  const pending = [...inFlightCampaignSends];
+  const paused = module.exports.pauseAll();
+  await Promise.allSettled(pending);
+  return paused;
+}
+
+function finishE2eeCycle(ready) {
+  if (ready === true) e2eeCyclePaused = false;
+  return !e2eeCyclePaused;
 }
 
 function isValidSavedSchedule(schedule) {
@@ -420,8 +565,11 @@ module.exports = {
       return;
     }
     if (savedSchedule) {
-      if (isValidSavedSchedule(savedSchedule)) startSchedule(api, threadID, savedSchedule);
-      await api.sendMessage(`⚠️ توجد جدولة محفوظة بالفعل. أرسل «${commandName} ايقاف» أولًا لتغييرها.`, threadID);
+      if (isValidSavedSchedule(savedSchedule) && !LEGACY_RESUME_REQUIRES_E2EE) startSchedule(api, threadID, savedSchedule);
+      const notice = LEGACY_RESUME_REQUIRES_E2EE
+        ? `⚠️ يوجد جدول قديم محفوظ؛ لم يبدأ. في الخاص أرسل «${commandName} استئناف قديم ${threadID}» لمعاينته، ثم أكد الاستئناف يدويًا.`
+        : `⚠️ توجد جدولة محفوظة بالفعل. أرسل «${commandName} ايقاف» أولًا لتغييرها.`;
+      await api.sendMessage(notice, threadID);
       return;
     }
 
@@ -506,7 +654,37 @@ module.exports = {
     if (activeSchedules.has(key)) return true;
     try { return isValidSavedSchedule(commandState.get(stateCommandName, key)); } catch { return false; }
   },
+  hasActiveSchedules() {
+    return activeSchedules.size > 0;
+  },
+  getSavedScheduleForE2eeResume,
+  resumeSavedScheduleE2EE(api, threadID, options = {}) {
+    if (!LEGACY_RESUME_REQUIRES_E2EE || e2eeCyclePaused || options.secureSendReady !== true ||
+        typeof options.sendCampaignMessage !== 'function' || !options.expectedSnapshot) {
+      return { ok: false, reason: 'e2ee_not_ready' };
+    }
+    const preview = getSavedScheduleForE2eeResume(threadID);
+    if (!preview) return { ok: false, reason: 'not_resumable' };
+    if (preview.snapshot !== options.expectedSnapshot) return { ok: false, reason: 'changed' };
+    let schedule;
+    try { schedule = JSON.parse(preview.snapshot); }
+    catch { return { ok: false, reason: 'not_resumable' }; }
+    const started = startE2eeResume(api, threadID, schedule, options);
+    return started ? { ok: true } : { ok: false, reason: 'state_write_failed' };
+  },
+  stopE2eeResume(threadID) {
+    const key = String(threadID);
+    const active = activeSchedules.get(key);
+    if (!active || !active.schedule || !active.schedule.e2eeResume) return false;
+    activeSchedules.delete(key);
+    cancelSleep(key);
+    commandState.remove(stateCommandName, key);
+    return true;
+  },
+  pauseForE2eeCycle,
+  finishE2eeCycle,
   resumeAll(api, options = {}) {
+    if (LEGACY_RESUME_REQUIRES_E2EE) return 0;
     let saved;
     try {
       saved = commandState.getAll(stateCommandName);

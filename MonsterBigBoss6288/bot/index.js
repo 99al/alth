@@ -6,6 +6,8 @@ const { installDelayedSendMessage } = require('./delayed-send-message.cjs');
 const { createMqttSendRecovery, stopMqttListener } = require('./mqtt-recovery.cjs');
 const privateChatDiagnostics = require('./private-chat-diagnostics.cjs');
 const { createE2eeIntegration, createInboundMessageDeduper } = require('./e2ee-integration.cjs');
+const { createE2eeCycleGuard } = require('./e2ee-cycle-guard.cjs');
+const { createE2eeCycleRunner } = require('./e2ee-cycle-runner.cjs');
 
 function prepareFcaRuntimeConfig() {
   const configPath = path.join(process.cwd(), 'fca-config.json');
@@ -64,7 +66,10 @@ const {
   handleMessage,
   handleEvent,
   pausePersistentCommands,
+  pauseCampaignsForE2eeCycle,
+  finishCampaignCycle: finishCampaignsForE2eeCycle,
   resumePersistentCommands,
+  handleLegacyJareedResume,
   startNmCommand,
   stopNmCommand,
   configurePrivateAdminControl,
@@ -230,6 +235,15 @@ let listenerErrorCount = 0;
 let lastReconnectRequest = 0;
 let e2eeIntegration = null;
 const inboundMessageDeduper = createInboundMessageDeduper();
+const e2eeCycleGuard = createE2eeCycleGuard();
+
+function sendRemoteCampaignMessage(message, recipientID) {
+  const integration = e2eeIntegration;
+  if (!integration || !integration.started || typeof integration.sendDirectMessage !== 'function') {
+    return Promise.reject(new Error('E2EE_NOT_READY'));
+  }
+  return integration.sendDirectMessage(recipientID, message);
+}
 
 const privateAdminControlHandler = typeof configurePrivateAdminControl === 'function' ? configurePrivateAdminControl({
   getStatus: () => ({
@@ -288,38 +302,57 @@ function handleBotSendError(error) {
   }
 }
 
+const e2eeCycleRunner = createE2eeCycleRunner({
+  claimCycle: () => e2eeCycleGuard.claim(),
+  pauseCampaigns: () => pauseCampaignsForE2eeCycle(),
+  finishCampaignCycle: ready => finishCampaignsForE2eeCycle(ready),
+  createIntegration: api => {
+    let integration;
+    integration = createE2eeIntegration({
+      api,
+      onError(stage) {
+        if (stage === 'start') {
+          console.error('[الث] تعذر تشغيل قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
+        } else if (stage === 'message') {
+          console.error('[الث] تعذر معالجة رسالة E2EE؛ يستمر مستمع FCA دون تغيير.');
+        } else {
+          console.error('[الث] تعذر تنفيذ خطوة في قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
+        }
+      },
+      onMessage: async (event, secureApi) => {
+        if (isRestarting || botApi !== api) return;
+        if (inboundMessageDeduper.isDuplicate(event.messageID, event.body)) return;
+        await handleMessage(secureApi, event, {
+          privateAdminControl: privateAdminControlHandler,
+          botAccountID: botUserID,
+          isBotPaused: isBotControlPaused,
+          e2eeEnabled: process.env.BOT2_E2EE_ENABLED === 'true',
+          legacyJareedResumeHandler: handleLegacyJareedResume,
+          secureSendReady: Boolean(integration && integration.started),
+          sendCampaignMessage: sendRemoteCampaignMessage
+        });
+      }
+    });
+    e2eeIntegration = integration;
+    return integration;
+  },
+  onReady: async (api, _integration, client) => {
+    if (!client || isRestarting || botApi !== api) return false;
+    console.log('[الث] قناة رسائل E2EE جاهزة؛ تُعالج الرسائل النصية المشفرة فقط.');
+    return true;
+  },
+  onFailure: reason => {
+    if (reason === 'cycle_already_claimed') {
+      console.error('[الث] تخطيت بدء E2EE لأن دورة التهيئة الوحيدة سبق حجزها.');
+    } else {
+      console.error('[الث] لم تكتمل دورة E2EE؛ لن تُعاد تلقائيًا وستبقى حملات «جريدة» متوقفة.');
+    }
+  },
+});
+
 function startE2eeForBot(api) {
   if (process.env.BOT2_E2EE_ENABLED !== 'true') return false;
-
-  const integration = createE2eeIntegration({
-    api,
-    onError(stage) {
-      if (stage === 'start') {
-        console.error('[الث] تعذر تشغيل قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
-      } else if (stage === 'message') {
-        console.error('[الث] تعذر معالجة رسالة E2EE؛ يستمر مستمع FCA دون تغيير.');
-      } else {
-        console.error('[الث] تعذر تنفيذ خطوة في قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
-      }
-    },
-    onMessage: async (event, secureApi) => {
-      if (isRestarting || botApi !== api) return;
-      if (inboundMessageDeduper.isDuplicate(event.messageID, event.body)) return;
-      await handleMessage(secureApi, event, {
-        privateAdminControl: privateAdminControlHandler,
-        botAccountID: botUserID,
-        isBotPaused: isBotControlPaused
-      });
-    }
-  });
-
-  e2eeIntegration = integration;
-  integration.start().then(client => {
-    if (!client || isRestarting || botApi !== api) return integration.stop();
-    console.log('[الث] قناة رسائل E2EE جاهزة؛ تُعالج الرسائل النصية المشفرة فقط.');
-  }).catch(() => {
-    if (e2eeIntegration === integration) e2eeIntegration = null;
-  });
+  void e2eeCycleRunner.start(api);
   return true;
 }
 
@@ -928,7 +961,9 @@ async function startListening(api) {
               {
                 privateAdminControl: privateAdminControlHandler,
                 botAccountID: botUserID,
-                isBotPaused: isBotControlPaused
+                isBotPaused: isBotControlPaused,
+                secureSendReady: Boolean(e2eeIntegration && e2eeIntegration.started),
+                sendCampaignMessage: sendRemoteCampaignMessage
               }
             );
           }

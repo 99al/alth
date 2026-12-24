@@ -40,6 +40,13 @@ function createBorrowedFcaApi(api) {
       // fb-messenger-e2ee@0.1.12 calls stopListenMqtt() on disconnect even
       // when listenFca:false. The FCA listener belongs to Bot 2, not this client.
       if (property === 'stopListenMqtt') return undefined;
+      // The E2EE client must never downgrade an encrypted send to FCA plaintext.
+      if (property === 'sendMessage') {
+        return (...args) => withOptionalCallback(
+          Promise.reject(e2eeError('E2EE_PLAINTEXT_FALLBACK_BLOCKED')),
+          args,
+        );
+      }
       const value = Reflect.get(target, property, receiver);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -323,9 +330,21 @@ function createE2eeIntegration(options = {}) {
     return false;
   }
 
+  async function sendDirectMessage(threadId, text) {
+    const targetID = String(threadId || '');
+    if (!started || !client || typeof client.sendMessage !== 'function') {
+      throw new Error('E2EE_NOT_READY');
+    }
+    if (!/^[1-9]\d{4,23}$/u.test(targetID) || typeof text !== 'string' || !text.trim()) {
+      throw new Error('E2EE_INVALID_DIRECT_MESSAGE');
+    }
+    return client.sendMessage({ threadId: targetID, text });
+  }
+
   return Object.freeze({
     start,
     stop,
+    sendDirectMessage,
     get started() { return started; },
   });
 }

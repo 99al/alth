@@ -147,6 +147,27 @@ test('start uses one FCA API, disables the second listener, and protects Bot 2 M
   assert.equal(calls.fcaStops, 0);
 });
 
+test('remote direct sends require a ready E2EE client and never fall back to FCA', async () => {
+  const calls = createCalls();
+  const bridge = createE2eeIntegration({
+    api: createFcaApi(calls),
+    deviceStorePath: '/tmp/bot2-e2ee-test-device.json',
+    clientFactory: createFakeClientFactory(calls),
+  });
+
+  await assert.rejects(bridge.sendDirectMessage('61596420267592', 'synthetic private message'), /E2EE_NOT_READY/);
+  await bridge.start();
+  await assert.rejects(
+    calls.options.fcaApi.sendMessage('must not become plaintext', '61593671330821'),
+    error => error.code === 'E2EE_PLAINTEXT_FALLBACK_BLOCKED',
+  );
+  await bridge.sendDirectMessage('61593671330821', 'synthetic private message');
+  assert.deepEqual(calls.e2eeMessages, [{ threadId: '61593671330821', text: 'synthetic private message' }]);
+  assert.equal(calls.fcaMessages.length, 0);
+  await assert.rejects(bridge.sendDirectMessage('not-an-id', 'synthetic private message'), /E2EE_INVALID_DIRECT_MESSAGE/);
+  await bridge.stop();
+});
+
 test('encrypted text replies, reactions, and typing use the E2EE client; other threads retain FCA behavior', async () => {
   const calls = createCalls();
   const api = createFcaApi(calls);

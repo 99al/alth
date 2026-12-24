@@ -7,6 +7,7 @@ const { getBotCommandProfile } = require('./bot-command-profile.cjs');
 const privateChatDiagnostics = require('./private-chat-diagnostics.cjs');
 const botControlState = require('./bot-control-state.cjs').defaultStore;
 const { createPrivateAdminControl, registerBotAccountAsAdmin } = require('./private-admin-control.cjs');
+const remoteJareed = require('./remote-jareed.cjs').defaultRemoteJareed;
 const serviceCommandProfile = getBotCommandProfile();
 const adminIdHandler = createAdminIdHandler({ store: adminStore });
 let botAccountID = null;
@@ -63,6 +64,8 @@ function loadAdmins(configPath = path.join(__dirname, 'admins-config.json')) {
 }
 
 const commandRegistry = new Map();
+const pendingLegacyResumePreviews = new Map();
+const LEGACY_RESUME_PREVIEW_TTL_MS = 5 * 60 * 1000;
 
 // ─── عداد الرسائل لكل جروب ───
 // كل 568 رسالة يتفاعل البوت
@@ -86,6 +89,97 @@ const BOT_NICKNAME = `┌─── ⋆⋅☠︎⋅⋆ ───┐
 // ─── التحقق من المشرف ───
 function isAdmin(senderID) {
   return adminStore.isAdmin(senderID);
+}
+
+async function handleLegacyJareedResume(api, event, dependencies = {}) {
+  const canAdmin = dependencies.isAdmin || isAdmin;
+  const commandEnabled = dependencies.isCommandEnabled || isCommandEnabled;
+  const commandProfile = dependencies.commandProfile || serviceCommandProfile;
+  const commands = dependencies.commands || commandRegistry;
+  const body = String(event.body || '').trim();
+  const threadID = String(event.threadID || '');
+  const senderID = String(event.senderID || '');
+  const prefix = `${commandProfile.jareed.commandName} استئناف قديم`;
+  if (commandProfile.id !== 'second' || dependencies.e2eeEnabled !== true ||
+      !(body === prefix || body.startsWith(`${prefix} `))) return false;
+  if (!canAdmin(senderID)) return true;
+  if (dependencies.secureSendReady !== true) return true;
+  if (!commandEnabled(commandProfile.jareed.commandName)) return true;
+  const isPrivate = event.isGroup === false || (event.isGroup !== true && threadID && senderID && threadID === senderID);
+  if (!isPrivate) return true;
+  const command = commands.get(commandProfile.jareed.commandName);
+  if (!command || typeof command.getSavedScheduleForE2eeResume !== 'function') {
+    await api.sendMessage('تعذر فتح معاينة الجدول القديم الآن.', threadID);
+    return true;
+  }
+
+  const stopMatch = body.match(/^جريدة استئناف قديم إيقاف ([1-9]\d{4,24})$/u) ||
+    body.match(/^جريدة استئناف قديم ايقاف ([1-9]\d{4,24})$/u);
+  if (stopMatch) {
+    try {
+      const stopped = command.stopE2eeResume(stopMatch[1]);
+      await api.sendMessage(stopped ? '⏹️ أُوقف استئناف الجدول القديم.' : 'لا يوجد استئناف قديم نشط بهذا المعرّف.', threadID);
+    } catch {
+      await api.sendMessage('تعذر حفظ إيقاف الجدول القديم.', threadID);
+    }
+    return true;
+  }
+
+  if (body === `${prefix} إلغاء` || body === `${prefix} الغاء`) {
+    pendingLegacyResumePreviews.delete(senderID);
+    await api.sendMessage('أُلغيت معاينة استئناف الجدول القديم.', threadID);
+    return true;
+  }
+
+  const confirmMatch = body.match(/^جريدة استئناف قديم تأكيد ([1-9]\d{4,24})$/u);
+  if (confirmMatch) {
+    const pending = pendingLegacyResumePreviews.get(senderID);
+    if (!pending || pending.threadID !== confirmMatch[1] || Date.now() > pending.expiresAt) {
+      pendingLegacyResumePreviews.delete(senderID);
+      await api.sendMessage('انتهت المعاينة أو لا توجد معاينة مطابقة. أعد طلب المعاينة ثم راجعها.', threadID);
+      return true;
+    }
+    if (remoteJareed.hasActiveCampaigns()) {
+      await api.sendMessage('⚠️ توجد حملة «جريدة» أخرى نشطة؛ أوقفها أولًا قبل استئناف الجدول القديم.', threadID);
+      return true;
+    }
+    const result = command.resumeSavedScheduleE2EE(api, pending.threadID, {
+      expectedSnapshot: pending.snapshot,
+      notificationThreadID: threadID,
+      secureSendReady: dependencies.secureSendReady === true,
+      sendCampaignMessage: dependencies.sendCampaignMessage,
+    });
+    if (result.ok) {
+      pendingLegacyResumePreviews.delete(senderID);
+      await api.sendMessage('✅ بدأ استئناف الجدول بعد تأكيدك؛ الإرسال مشفر فقط، كل دقيقتين، ويتوقف عند 24 ساعة أو 720 محاولة. بعد إعادة تشغيل أخرى ستلزم معاينة وتأكيد جديدان.', threadID);
+    } else {
+      await api.sendMessage(result.reason === 'changed'
+        ? 'تغير الجدول منذ المعاينة؛ لم يبدأ. أعد المعاينة.'
+        : 'لم يبدأ الاستئناف؛ الجدول غير متاح أو لم تعد قناة E2EE جاهزة.', threadID);
+    }
+    return true;
+  }
+
+  const previewMatch = body.match(/^جريدة استئناف قديم ([1-9]\d{4,24})$/u);
+  if (!previewMatch) {
+    await api.sendMessage(`الصيغة في الخاص: ${prefix} <معرّف المحادثة>، أو ${prefix} إيقاف <معرّف المحادثة>.`, threadID);
+    return true;
+  }
+  const preview = command.getSavedScheduleForE2eeResume(previewMatch[1]);
+  if (!preview) {
+    await api.sendMessage('لا يوجد جدول قديم صالح للاستئناف بهذا المعرّف، أو أنه نشط/منتهي/متوقف.', threadID);
+    return true;
+  }
+  pendingLegacyResumePreviews.set(senderID, {
+    threadID: preview.threadID,
+    snapshot: preview.snapshot,
+    expiresAt: Date.now() + LEGACY_RESUME_PREVIEW_TTL_MS,
+  });
+  const recipientSummary = preview.recipients.map(item => `${item.name || 'محادثة'} — ${item.threadID}`).join('\n');
+  const remainingHours = (preview.remainingMs / (60 * 60 * 1000)).toFixed(2);
+  const text = `⚠️ معاينة جدول «جريدة» قديم؛ لم يبدأ أي إرسال.\nالمحادثة المحفوظة: ${preview.threadID}\nالمستلم/المحادثات:\n${recipientSummary}\nالرسالة كما حُفظت:\n${preview.message}\n\nعند التأكيد: E2EE فقط، محاولة كل دقيقتين، حد أقصى 24 ساعة إجمالًا و720 محاولة إجمالًا. المتبقي لهذا الجدول: نحو ${remainingHours} ساعة و${preview.remainingAttempts} محاولة.\nللتأكيد: ${commandProfile.jareed.commandName} استئناف قديم تأكيد ${preview.threadID}\nللإلغاء: ${commandProfile.jareed.commandName} استئناف قديم إلغاء`;
+  await api.sendMessage(text, threadID);
+  return true;
 }
 
 // ─── تحميل الأوامر ───
@@ -206,6 +300,34 @@ async function handleMessage(api, event, dependencies = {}) {
     ? dependencies.isBotPaused() === true
     : false;
   if (paused) return;
+
+  const defaultRemoteCampaignHandler = typeof remoteJareed !== 'undefined' ? remoteJareed : null;
+  const remoteCampaignHandler = dependencies.remoteJareedHandler || defaultRemoteCampaignHandler;
+  if (remoteCampaignHandler && typeof remoteCampaignHandler.handle === 'function') {
+    try {
+      if (await remoteCampaignHandler.handle(api, event, {
+        isAdmin: canAdmin,
+        secureSendReady: dependencies.secureSendReady === true,
+        sendCampaignMessage: dependencies.sendCampaignMessage,
+        hasOtherActiveCampaign: () => {
+          const legacy = commands.get(commandProfile.jareed.commandName);
+          return Boolean(legacy && typeof legacy.hasActiveSchedules === 'function' && legacy.hasActiveSchedules());
+        },
+      })) return;
+    } catch {
+      console.error('[الث] تعذر معالجة أمر «جريدة»؛ لم يتم تمرير الإرسال إلى مسار آخر.');
+      if (/^جريدة(?:\s|$)/u.test(body)) return;
+    }
+  }
+
+  if (typeof dependencies.legacyJareedResumeHandler === 'function' &&
+      await dependencies.legacyJareedResumeHandler(api, event, {
+        ...dependencies,
+        isAdmin: canAdmin,
+        isCommandEnabled: commandEnabled,
+        commandProfile,
+        commands,
+      })) return;
 
   // إدارة المشرفين بالأيدي قبل متابعة جريد، العداد، الردود والتفاعلات.
   if (adminCommands && typeof adminCommands.handle === 'function' &&
@@ -451,9 +573,15 @@ async function handleMessage(api, event, dependencies = {}) {
       cmd &&
       typeof cmd.execute === 'function'
     ) {
-      const commandEvent = matchedJareedName === commandProfile.jareed.commandName
-        ? event
-        : { ...event, body: `${commandProfile.jareed.commandName}${body.slice(matchedJareedName.length)}` };
+    const commandEvent = matchedJareedName === commandProfile.jareed.commandName
+      ? event
+      : { ...event, body: `${commandProfile.jareed.commandName}${body.slice(matchedJareedName.length)}` };
+      const isManualStop = new RegExp(`^${commandProfile.jareed.commandName}\\s+(?:ايقاف|إيقاف)$`, 'u').test(String(commandEvent.body || '').trim());
+      if (commandProfile.id === 'second' && process.env.BOT2_E2EE_ENABLED === 'true' &&
+          remoteJareed.hasActiveCampaigns() && !isManualStop) {
+        await Promise.resolve(api.sendMessage('⚠️ توجد حملة «جريدة» أخرى نشطة؛ أوقفها أولًا قبل بدء حملة أخرى.', threadID)).catch(() => {});
+        return;
+      }
       Promise.resolve(
         cmd.execute(api, commandEvent)
       ).catch(() => console.error('[الث] تعذر تنفيذ أمر الجدولة.'));
@@ -617,14 +745,43 @@ function pausePersistentCommands(commandMap = commandRegistry, options = {}) {
       console.error('[الث] تعذر تعليق إحدى المهام المحفوظة مؤقتًا.');
     }
   }
+  try { paused += remoteJareed.pauseAll(); }
+  catch {
+    failures++;
+    console.error('[الث] تعذر تعليق حملة «جريدة» مؤقتًا.');
+  }
   if (options.throwOnError && failures > 0) throw new Error('PAUSE_TASKS_FAILED');
   return paused;
+}
+
+async function pauseCampaignsForE2eeCycle() {
+  const legacyJareed = commandRegistry.get(serviceCommandProfile.jareed.commandName);
+  const pending = [Promise.resolve().then(() => remoteJareed.pauseForE2eeCycle())];
+  if (legacyJareed && typeof legacyJareed.pauseForE2eeCycle === 'function') {
+    pending.push(Promise.resolve().then(() => legacyJareed.pauseForE2eeCycle()));
+  }
+  const results = await Promise.allSettled(pending);
+  if (results.some(result => result.status === 'rejected')) throw new Error('PAUSE_CAMPAIGNS_FOR_E2EE_FAILED');
+}
+
+function finishCampaignCycle(ready) {
+  let result = true;
+  try { remoteJareed.finishE2eeCycle(ready); } catch { result = false; }
+  const legacyJareed = commandRegistry.get(serviceCommandProfile.jareed.commandName);
+  try {
+    if (legacyJareed && typeof legacyJareed.finishE2eeCycle === 'function') {
+      if (legacyJareed.finishE2eeCycle(ready) === false && ready === true) result = false;
+    }
+  } catch { result = false; }
+  return result;
 }
 
 function resumePersistentCommands(api, commandMap = commandRegistry, options = {}) {
   let resumed = 0;
   let failures = 0;
   for (const name of ['ويس', serviceCommandProfile.jareed.commandName, 'هويه', 'قروب', 'كاتش']) {
+    if (name === serviceCommandProfile.jareed.commandName && serviceCommandProfile.id === 'second' &&
+        process.env.BOT2_E2EE_ENABLED === 'true') continue;
     const command = commandMap.get(name);
     if (!command || typeof command.resumeAll !== 'function') continue;
     try {
@@ -677,7 +834,10 @@ module.exports = {
   isBotControlPaused,
   cancelActiveNameLoops,
   pausePersistentCommands,
+  pauseCampaignsForE2eeCycle,
+  finishCampaignCycle,
   resumePersistentCommands,
+  handleLegacyJareedResume,
   startNmCommand,
   stopNmCommand
 };
