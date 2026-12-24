@@ -117,6 +117,31 @@ test('ويس starts its loop before the start notice finishes sending', async t 
   await pendingStart;
 });
 
+test('ويس direct MQTT typing is blocked with all FCA sends during a cycle', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { createOutboundSendGate } = require('./e2ee-send-gate.cjs');
+  const threadID = 'thread-wis-guarded-mqtt';
+  const command = fresh('./Commands/قصف.js');
+  const calls = [];
+  const api = {
+    ctx: { mqttClient: { publish() { calls.push('mqtt-publish'); } } },
+    sendMessage() { calls.push('fca-send'); return Promise.resolve(); },
+    sendTypingIndicator() { calls.push('fca-typing'); return Promise.resolve(); },
+  };
+  const gate = createOutboundSendGate();
+  gate.wrapApi(api);
+  gate.block();
+  t.after(() => { command.cancel(threadID); command.pauseAll(); });
+  await command.execute(api, { body: 'ويس', threadID });
+  await flushAsyncWork();
+  assert.deepEqual(calls, []);
+  command.pauseAll();
+  gate.release();
+  t.mock.timers.tick(6000);
+  await flushAsyncWork();
+  assert.deepEqual(calls, [], 'a paused old loop does not publish after release');
+});
+
 test('ويس restarts a saved but inactive run without falsely saying it is already running', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const threadID = 'thread-wis-stale-saved-state';
@@ -205,6 +230,41 @@ test('Bot 2 resumePersistentCommands leaves a saved legacy جريدة schedule i
   assert.equal(result.resumed, 0);
   assert.equal(result.saved, true, 'the old record is retained for deliberate review');
   assert.deepEqual(result.messages, [], 'startup does not send the saved message');
+});
+
+test('Bot 2 startup skips every saved send campaign but preserves its records and resumes non-send protections', () => {
+  const previousProfile = process.env.BOT_COMMAND_PROFILE;
+  const previousE2ee = process.env.BOT2_E2EE_ENABLED;
+  process.env.BOT_COMMAND_PROFILE = 'second';
+  process.env.BOT2_E2EE_ENABLED = 'false';
+  const { resumePersistentCommands } = fresh('./main');
+  const sentCampaigns = [];
+  const resumedProtections = [];
+  const commandMap = new Map([
+    ['ويس', { resumeAll() { sentCampaigns.push('ويس'); return 1; } }],
+    ['جريدة', { resumeAll() { sentCampaigns.push('جريدة'); return 1; } }],
+    ['هويه', { resumeAll() { resumedProtections.push('هويه'); return 1; } }],
+    ['قروب', { resumeAll() { resumedProtections.push('قروب'); return 1; } }],
+    ['كاتش', { resumeAll() { resumedProtections.push('كاتش'); return 1; } }],
+  ]);
+  commandState.set('ويس', 'saved-wis-startup-guard', true);
+  commandState.set('جريدة', 'saved-jareed-startup-guard', { message: 'محفوظة محليًا' });
+  try {
+    const resumed = resumePersistentCommands({}, commandMap, { skipSavedSends: true });
+    assert.equal(resumed, 3);
+    assert.deepEqual(sentCampaigns, [], 'no saved send command is resumed');
+    assert.deepEqual(resumedProtections, ['هويه', 'قروب', 'كاتش']);
+    assert.equal(commandState.get('ويس', 'saved-wis-startup-guard'), true);
+    assert.deepEqual(commandState.get('جريدة', 'saved-jareed-startup-guard'), { message: 'محفوظة محليًا' });
+  } finally {
+    commandState.remove('ويس', 'saved-wis-startup-guard');
+    commandState.remove('جريدة', 'saved-jareed-startup-guard');
+    if (previousProfile === undefined) delete process.env.BOT_COMMAND_PROFILE;
+    else process.env.BOT_COMMAND_PROFILE = previousProfile;
+    if (previousE2ee === undefined) delete process.env.BOT2_E2EE_ENABLED;
+    else process.env.BOT2_E2EE_ENABLED = previousE2ee;
+    delete require.cache[require.resolve('./main')];
+  }
 });
 
 test('Bot 2 legacy resume requires preview and confirmation, and E2EE-cycle pause waits for an in-flight send', async t => {

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { associateOutboundSendGate } = require('./e2ee-send-gate.cjs');
 
 const DEFAULT_DEVICE_STORE_PATH = '/data/alth-e2ee-device-store.json';
 const DEFAULT_DEDUPE_TTL_MS = 10 * 60 * 1000;
@@ -186,7 +187,7 @@ function createE2eeMessageApi(api, client, event, sendGate) {
       : Promise.resolve().then(operation);
   }
 
-  return new Proxy(api, {
+  const secureApi = new Proxy(api, {
     get(target, property, receiver) {
       if (property === 'sendMessage' && rawSendMessage) {
         return (...args) => {
@@ -248,6 +249,8 @@ function createE2eeMessageApi(api, client, event, sendGate) {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
+  if (sendGate) associateOutboundSendGate(secureApi, sendGate);
+  return secureApi;
 }
 
 function mapE2eeTextMessage(message) {

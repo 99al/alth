@@ -755,6 +755,8 @@ function pausePersistentCommands(commandMap = commandRegistry, options = {}) {
 }
 
 async function pauseCampaignsForE2eeCycle() {
+  const wis = commandRegistry.get('ويس');
+  if (wis && typeof wis.pauseAll === 'function') wis.pauseAll();
   const legacyJareed = commandRegistry.get(serviceCommandProfile.jareed.commandName);
   const pending = [Promise.resolve().then(() => remoteJareed.pauseForE2eeCycle())];
   if (legacyJareed && typeof legacyJareed.pauseForE2eeCycle === 'function') {
@@ -780,6 +782,7 @@ function resumePersistentCommands(api, commandMap = commandRegistry, options = {
   let resumed = 0;
   let failures = 0;
   for (const name of ['ويس', serviceCommandProfile.jareed.commandName, 'هويه', 'قروب', 'كاتش']) {
+    if (options.skipSavedSends === true && ['ويس', serviceCommandProfile.jareed.commandName].includes(name)) continue;
     if (name === serviceCommandProfile.jareed.commandName && serviceCommandProfile.id === 'second' &&
         process.env.BOT2_E2EE_ENABLED === 'true') continue;
     const command = commandMap.get(name);

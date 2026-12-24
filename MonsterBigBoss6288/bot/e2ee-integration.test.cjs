@@ -10,7 +10,7 @@ const {
   safeE2eeErrorClass,
   safeLoadFBClient,
 } = require('./e2ee-integration.cjs');
-const { createOutboundSendGate, SEND_PAUSED_CODE } = require('./e2ee-send-gate.cjs');
+const { createOutboundSendGate, getOutboundSendGate, SEND_PAUSED_CODE } = require('./e2ee-send-gate.cjs');
 
 function createFakeClientFactory(calls, overrides = {}) {
   let client;
@@ -281,6 +281,7 @@ test('send gate blocks direct E2EE messages, reactions, typing, and remote campa
   const sendGate = createOutboundSendGate();
   sendGate.block();
   const api = createFcaApi(calls);
+  sendGate.wrapApi(api);
   const factory = createFakeClientFactory(calls);
   let eventApi;
   const bridge = createE2eeIntegration({
@@ -293,7 +294,9 @@ test('send gate blocks direct E2EE messages, reactions, typing, and remote campa
 
   await bridge.start();
   await factory.getClient().listeners.get('e2ee_message')(textEvent);
+  assert.equal(getOutboundSendGate(eventApi), sendGate, 'the E2EE proxy carries the MQTT guard');
   await assert.rejects(eventApi.sendMessage('blocked direct reply', 'group-123'), error => error.code === SEND_PAUSED_CODE);
+  await assert.rejects(eventApi.sendMessage('blocked FCA fallback', 'other-thread'), error => error.code === SEND_PAUSED_CODE);
   await assert.rejects(eventApi.setMessageReaction('👍', 'e2ee-message-123'), error => error.code === SEND_PAUSED_CODE);
   await assert.rejects(eventApi.sendTypingIndicator('group-123', true), error => error.code === SEND_PAUSED_CODE);
   await assert.rejects(bridge.sendDirectMessage('61593671330821', 'blocked campaign'), error => error.code === SEND_PAUSED_CODE);

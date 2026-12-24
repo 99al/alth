@@ -24,14 +24,53 @@ function installDelayedSendMessage(api, options = {}) {
   const onError = typeof options.onError === 'function' ? options.onError : null;
   const onSuccess = typeof options.onSuccess === 'function' ? options.onSuccess : null;
   const rawSendMessage = api.sendMessage.bind(api);
+  const sendGate = options.sendGate || null;
 
   const wrappedSendMessage = function (msg, threadID, callback, ...rest) {
+    let ticket;
+    try {
+      if (sendGate) ticket = sendGate.captureTicket();
+    } catch (error) {
+      if (typeof callback === 'function') queueMicrotask(() => { try { callback(error); } catch {} });
+      const rejected = Promise.reject(error);
+      rejected.catch(() => {});
+      return rejected;
+    }
     const text = typeof msg === 'string' ? msg : (msg?.body || '');
     const typingDuration = typingDurationForText(text);
     const queueKey = String(threadID ?? '');
     const previous = delayedSendQueues.get(queueKey) || Promise.resolve();
 
     const sendPromise = previous.catch(() => {}).then(() => new Promise((resolve, reject) => {
+      let settled = false;
+      let callbackCalled = false;
+      let timeout;
+      const finish = (handler, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        notify(handler === reject ? onError : onSuccess, value);
+        handler(value);
+      };
+      const sendCallback = (sendErr, messageInfo) => {
+        if (callbackCalled) return;
+        callbackCalled = true;
+        if (typeof callback === 'function') {
+          try { callback(sendErr, messageInfo); } catch {}
+        }
+        if (sendErr) finish(reject, sendErr);
+        else finish(resolve, messageInfo);
+      };
+      const validTicket = () => {
+        try {
+          if (sendGate) sendGate.assertTicket(ticket);
+          return true;
+        } catch (error) {
+          sendCallback(error);
+          return false;
+        }
+      };
+      if (!validTicket()) return;
       if (typeof api.sendTypingIndicator === 'function') {
         try {
           Promise.resolve(api.sendTypingIndicator(threadID, true, { autoStop: false }, () => {})).catch(() => {});
@@ -39,6 +78,7 @@ function installDelayedSendMessage(api, options = {}) {
       }
 
       setTimeout(() => {
+        if (!validTicket()) return;
         if (typeof api.sendTypingIndicator === 'function') {
           try {
             Promise.resolve(api.sendTypingIndicator(threadID, false, { autoStop: false }, () => {})).catch(() => {});
@@ -46,26 +86,9 @@ function installDelayedSendMessage(api, options = {}) {
         }
 
         setTimeout(() => {
-          let settled = false;
-          const finish = (handler, value) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timeout);
-            notify(handler === reject ? onError : onSuccess, value);
-            handler(value);
-          };
-          let callbackCalled = false;
-          const sendCallback = (sendErr, messageInfo) => {
-            if (callbackCalled) return;
-            callbackCalled = true;
-            if (typeof callback === 'function') {
-              try { callback(sendErr, messageInfo); } catch {}
-            }
-            if (sendErr) finish(reject, sendErr);
-            else finish(resolve, messageInfo);
-          };
+          if (!validTicket()) return;
           const args = [msg, threadID, sendCallback, ...rest];
-          const timeout = setTimeout(
+          timeout = setTimeout(
             () => finish(reject, new Error(`Messenger send timed out after ${sendTimeoutMs}ms`)),
             sendTimeoutMs
           );

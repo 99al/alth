@@ -33,10 +33,8 @@ function createE2eeCycleRunner({
     if (attempted) return false;
     attempted = true;
 
-    let sendGateBlocked = false;
     try {
       if (sendGate) {
-        sendGateBlocked = true;
         try {
           sendGate.block();
           await sendGate.drain();
@@ -62,15 +60,15 @@ function createE2eeCycleRunner({
         if (!client) return fail('initialization_failed', integration);
         const ready = await onReady(api, integration, client);
         if (ready === false) return fail('readiness_rejected', integration);
-        try { finishCampaignCycle(true); } catch { return fail('campaign_gate_failed', integration); }
+        try {
+          if (finishCampaignCycle(true) === false) return fail('campaign_gate_failed', integration);
+        } catch { return fail('campaign_gate_failed', integration); }
         return true;
       } catch {
         return fail('initialization_failed', integration);
       }
-    } finally {
-      if (sendGateBlocked) {
-        try { sendGate.release(); } catch {}
-      }
+    } catch {
+      return fail('initialization_failed');
     }
   }
 

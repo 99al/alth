@@ -98,6 +98,7 @@ function getTextForCycle(index) {
 
 const activeLoops = new Map();
 const commandState = require('../command-state.cjs').defaultStore;
+const { getOutboundSendGate } = require('../e2ee-send-gate.cjs');
 let _reqCounter = 0;
 const TYPING_TIMEOUT_MS = 30_000;
 
@@ -140,9 +141,11 @@ async function sendTyping(api, threadID, isTyping) {
       request_id: ++_reqCounter,
       type: 4
     };
-    await withTimeout(new Promise((resolve, reject) =>
+    const publish = () => new Promise((resolve, reject) =>
       mqttClient.publish('/ls_req', JSON.stringify(wsContent), {}, (err) => err ? reject(err) : resolve())
-    ), TYPING_TIMEOUT_MS, 'typing publish');
+    );
+    const gate = getOutboundSendGate(api);
+    await withTimeout(gate ? gate.run(publish) : publish(), TYPING_TIMEOUT_MS, 'typing publish');
   } catch (e) {
     console.error(`[ويس] خطأ typing:`, e.message || e);
   }

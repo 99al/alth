@@ -8,6 +8,7 @@ const OUTBOUND_METHODS = new Set([
   'setMessageReactionMqtt',
 ]);
 const SEND_PAUSED_CODE = 'BOT2_E2EE_SEND_PAUSED';
+const apiGates = new WeakMap();
 
 function createSendError() {
   const error = new Error(SEND_PAUSED_CODE);
@@ -17,8 +18,8 @@ function createSendError() {
 
 function createOutboundSendGate() {
   let blocked = false;
+  let epoch = 0;
   const inFlight = new Set();
-  const wrappedApis = new WeakSet();
 
   function beginTrackedOperation() {
     let finish;
@@ -89,7 +90,6 @@ function createOutboundSendGate() {
 
   function wrapApi(api) {
     if (!api || typeof api !== 'object') throw new TypeError('A Messenger API object is required');
-    if (wrappedApis.has(api)) return api;
 
     const previous = [];
     try {
@@ -105,7 +105,7 @@ function createOutboundSendGate() {
         if (api[methodName] !== wrapped) throw new Error('SEND_GUARD_INSTALL_FAILED');
         previous.push({ methodName, original });
       }
-      wrappedApis.add(api);
+      apiGates.set(api, gate);
       return api;
     } catch {
       for (const { methodName, original } of previous.reverse()) {
@@ -116,6 +116,7 @@ function createOutboundSendGate() {
   }
 
   function block() {
+    epoch += 1;
     blocked = true;
     return true;
   }
@@ -152,16 +153,39 @@ function createOutboundSendGate() {
     return true;
   }
 
-  return Object.freeze({
+  function captureTicket() {
+    assertAllowed();
+    return epoch;
+  }
+
+  function assertTicket(ticket) {
+    if (blocked || ticket !== epoch) throw createSendError();
+    return true;
+  }
+
+  const gate = Object.freeze({
     wrapApi,
     block,
     drain,
     release,
     run,
     assertAllowed,
+    captureTicket,
+    assertTicket,
     get isBlocked() { return blocked; },
     get inFlightCount() { return inFlight.size; },
   });
+  return gate;
 }
 
-module.exports = { OUTBOUND_METHODS, SEND_PAUSED_CODE, createOutboundSendGate };
+function associateOutboundSendGate(api, gate) {
+  if (!api || typeof api !== 'object' || !gate || typeof gate.run !== 'function') {
+    throw new TypeError('An API object and outbound gate are required');
+  }
+  apiGates.set(api, gate);
+}
+
+module.exports = {
+  OUTBOUND_METHODS, SEND_PAUSED_CODE, createOutboundSendGate, associateOutboundSendGate,
+  getOutboundSendGate: api => apiGates.get(api),
+};

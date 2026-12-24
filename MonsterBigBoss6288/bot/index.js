@@ -9,6 +9,9 @@ const { createE2eeIntegration, createInboundMessageDeduper } = require('./e2ee-i
 const { createE2eeCycleGuard } = require('./e2ee-cycle-guard.cjs');
 const { createE2eeCycleRunner } = require('./e2ee-cycle-runner.cjs');
 const { createOutboundSendGate } = require('./e2ee-send-gate.cjs');
+const { shouldBlockOutboundUntilE2eeReady, startE2eeCycleIfExplicitlyEnabled } = require('./e2ee-startup-policy.cjs');
+const { createPostCycleAuthorization } = require('./e2ee-post-cycle-auth.cjs');
+const adminStore = require('./admin-store.cjs');
 
 function prepareFcaRuntimeConfig() {
   const configPath = path.join(process.cwd(), 'fca-config.json');
@@ -238,7 +241,11 @@ let e2eeIntegration = null;
 const inboundMessageDeduper = createInboundMessageDeduper();
 const e2eeCycleGuard = createE2eeCycleGuard();
 const outboundSendGate = createOutboundSendGate();
-if (process.env.BOT2_E2EE_ENABLED === 'true') outboundSendGate.block();
+if (shouldBlockOutboundUntilE2eeReady()) outboundSendGate.block();
+const postCycleAuthorization = createPostCycleAuthorization({
+  sendGate: outboundSendGate,
+  isAdmin: senderID => adminStore.isAdmin(senderID),
+});
 
 function sendRemoteCampaignMessage(message, recipientID) {
   const integration = e2eeIntegration;
@@ -260,12 +267,20 @@ function startPersistentRuntimeTasks(api) {
     console.error('[الث] تعذر استئناف قفل الاسم.');
   }
   try {
-    resumePersistentCommands(api);
+    resumePersistentCommands(api, undefined, { skipSavedSends: true });
   } catch {
     succeeded = false;
     console.error('[الث] تعذر استئناف بعض المهام الدورية.');
   }
   return succeeded;
+}
+
+function handleBlockedInbound(event, api) {
+  if (outboundSendGate.isBlocked && (isRestarting || botApi !== api || !e2eeIntegration || !e2eeIntegration.started)) return true;
+  return postCycleAuthorization.intercept(event, () => {
+    console.log('[الث] فُتح الإرسال بتفويض إداري جديد؛ تبقى حملات الإرسال المحفوظة متوقفة.');
+    startPersistentRuntimeTasks(api);
+  });
 }
 
 const privateAdminControlHandler = typeof configurePrivateAdminControl === 'function' ? configurePrivateAdminControl({
@@ -292,7 +307,7 @@ const privateAdminControlHandler = typeof configurePrivateAdminControl === 'func
     if (!botApi || isRestarting || outboundSendGate.isBlocked) return false;
     try {
       startNmCommand(botApi);
-      resumePersistentCommands(botApi, undefined, { throwOnError: true });
+      resumePersistentCommands(botApi, undefined, { throwOnError: true, skipSavedSends: true });
       return true;
     } catch {
       try { pausePersistentCommands(); } catch {}
@@ -342,12 +357,18 @@ const e2eeCycleRunner = createE2eeCycleRunner({
           console.error('[الث] تعذر تشغيل قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
         } else if (stage === 'message') {
           console.error('[الث] تعذر معالجة رسالة E2EE؛ يستمر مستمع FCA دون تغيير.');
+        } else if (stage === 'client') {
+          postCycleAuthorization.invalidate();
+          pausePersistentCommands();
+          stopNmTimers();
+          console.error('[الث] خطأ في عميل E2EE؛ حُجب الإرسال وأُبطل التفويض الحالي.');
         } else {
           console.error('[الث] تعذر تنفيذ خطوة في قناة E2EE؛ يستمر مستمع FCA دون تغيير.');
         }
       },
       onMessage: async (event, secureApi) => {
         if (isRestarting || botApi !== api) return;
+        if (handleBlockedInbound(event, api)) return;
         if (inboundMessageDeduper.isDuplicate(event.messageID, event.body)) return;
         await handleMessage(secureApi, event, {
           privateAdminControl: privateAdminControlHandler,
@@ -378,8 +399,7 @@ const e2eeCycleRunner = createE2eeCycleRunner({
 });
 
 function startE2eeForBot(api) {
-  if (process.env.BOT2_E2EE_ENABLED !== 'true') return null;
-  return e2eeCycleRunner.start(api);
+  return startE2eeCycleIfExplicitlyEnabled(api, e2eeCycleRunner);
 }
 
 async function stopE2eeIntegration(integration) {
@@ -817,9 +837,17 @@ function startBot() {
         return;
       }
       installDelayedSendMessage(api, {
+        sendGate: outboundSendGate,
         onError: handleBotSendError,
         onSuccess: () => mqttSendRecovery.recordSuccess()
       });
+      try {
+        outboundSendGate.wrapApi(api);
+      } catch {
+        console.error('[الث] تعذر تركيب حارس طابور الإرسال؛ لن يبدأ المستمع.');
+        scheduleRestart(5000);
+        return;
+      }
 
       try {
         if (
@@ -865,17 +893,25 @@ function startBot() {
       loadCommands();
 
       const e2eeAttempt = startE2eeForBot(api);
+      if (!e2eeAttempt && process.env.BOT2_E2EE_ENABLED === 'true') {
+        console.log('[الث] دورة E2EE لم تُفعّل صراحةً؛ الإرسال محجوب حتى تهيئة آمنة.');
+      }
       if (e2eeAttempt) {
         startListening(api);
-        const resumeAfterE2ee = () => {
+        const resumeAfterE2ee = ready => {
           if (isRestarting || botApi !== api) return;
+          if (ready !== true) return;
+          try {
+            const challenge = postCycleAuthorization.markReady();
+            console.log(`[الث] E2EE جاهزة والإرسال محجوب؛ لتفعيل الإرسال من مشرف في مجموعة: تفعيل الإرسال ${challenge}`);
+          } catch {
+            console.error('[الث] تعذر تجهيز تفويض الإرسال؛ يبقى الإرسال محجوبًا.');
+          }
           if (typeof isBotControlPaused === 'function' && isBotControlPaused()) {
             console.log('[الث] البوت متوقف مؤقتًا؛ مستمع الخاص جاهز لأوامر الإدارة فقط.');
-            return;
           }
-          startPersistentRuntimeTasks(api);
         };
-        Promise.resolve(e2eeAttempt).then(resumeAfterE2ee, resumeAfterE2ee);
+        Promise.resolve(e2eeAttempt).then(resumeAfterE2ee, () => {});
       } else if (typeof isBotControlPaused === 'function' && isBotControlPaused()) {
         console.log('[الث] البوت متوقف مؤقتًا؛ مستمع الخاص جاهز لأوامر الإدارة فقط.');
         startListening(api);
@@ -968,6 +1004,7 @@ async function startListening(api) {
 
       if (!event) return;
       listenerErrorCount = 0;
+      if (handleBlockedInbound(event, api)) return;
 
       try {
 
@@ -1055,6 +1092,7 @@ function scheduleRestart(delay) {
   if (isRestarting) return false;
 
   isRestarting = true;
+  if (shouldBlockOutboundUntilE2eeReady()) postCycleAuthorization.invalidate();
 
   pausePersistentCommands();
   stopNmTimers();

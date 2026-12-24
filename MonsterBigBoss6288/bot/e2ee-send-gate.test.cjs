@@ -122,3 +122,47 @@ test('delayed-send wrapper cannot bypass the gate installed beneath it', async (
   await assert.rejects(api.sendMessage('synthetic', 'thread'), error => error.code === SEND_PAUSED_CODE);
   assert.equal(actualSendCount, 0);
 });
+
+test('queued sends from before or during a cycle never escape after a later release', async () => {
+  const calls = [];
+  const api = {
+    sendMessage(message) { calls.push(['send', message]); return Promise.resolve(); },
+    sendTypingIndicator(_thread, active) { calls.push(['typing', active]); return Promise.resolve(); },
+  };
+  const gate = createOutboundSendGate();
+  gate.wrapApi(api);
+  installDelayedSendMessage(api, { sendGate: gate, typingDurationForText: () => 30, postTypingDelayMs: 0 });
+  gate.wrapApi(api);
+  const oldSend = api.sendMessage('before-cycle', 'thread');
+  oldSend.catch(() => {});
+  await tick();
+  assert.equal(gate.inFlightCount, 1, 'delayed request is tracked from enqueue');
+  gate.block();
+  await assert.rejects(api.sendMessage('during-cycle', 'thread'), error => error.code === SEND_PAUSED_CODE);
+  gate.release();
+  await assert.rejects(oldSend, error => error.code === SEND_PAUSED_CODE);
+  await gate.drain();
+  assert.equal(gate.inFlightCount, 0);
+  assert.deepEqual(calls, [['typing', true]], 'no old message or stale typing event crosses the cycle boundary');
+  await api.sendMessage('fresh-authorized-send', 'thread');
+  assert.ok(calls.some(([kind, message]) => kind === 'send' && message === 'fresh-authorized-send'));
+});
+
+test('drain waits for a queued send to be invalidated before initialization', async () => {
+  const api = { sendMessage() { throw new Error('must not reach FCA'); } };
+  const gate = createOutboundSendGate();
+  gate.wrapApi(api);
+  installDelayedSendMessage(api, { sendGate: gate, typingDurationForText: () => 20, postTypingDelayMs: 0 });
+  gate.wrapApi(api);
+  const pending = api.sendMessage('old', 'thread');
+  pending.catch(() => {});
+  await tick();
+  gate.block();
+  let drained = false;
+  const drain = gate.drain().then(() => { drained = true; });
+  await tick();
+  assert.equal(drained, false);
+  await assert.rejects(pending, error => error.code === SEND_PAUSED_CODE);
+  await drain;
+  assert.equal(drained, true);
+});

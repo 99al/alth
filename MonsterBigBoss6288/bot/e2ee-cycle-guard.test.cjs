@@ -50,12 +50,12 @@ test('cycle runner pauses campaigns before its single public initialization call
   assert.equal(await runner.start({}), false);
   assert.deepEqual(calls, [
     'send-block', 'send-drain', 'pause-campaigns', 'claim-cycle', 'create-integration',
-    'connectE2EE-cycle', 'ready', 'finish:true', 'send-release',
+    'connectE2EE-cycle', 'ready', 'finish:true',
   ]);
-  assert.equal(sendGate.blocked, false, 'success releases all outbound traffic after the cycle returns');
+  assert.equal(sendGate.blocked, true, 'success still requires a separate admin authorization');
 });
 
-test('deferred startup tasks can resume only after the E2EE runner returns and releases the gate', async () => {
+test('a successful E2EE runner never releases the send gate automatically', async () => {
   const sendGate = createOutboundSendGate();
   let completeConnection;
   let resumed = false;
@@ -72,7 +72,7 @@ test('deferred startup tasks can resume only after the E2EE runner returns and r
 
   const attempt = runner.start({});
   const resumeAfterAttempt = attempt.then(() => {
-    assert.equal(sendGate.isBlocked, false);
+    assert.equal(sendGate.isBlocked, true);
     resumed = true;
   });
   await new Promise(resolve => setImmediate(resolve));
@@ -104,7 +104,7 @@ test('failed cycle stays claimed and never launches another initialization', asy
   assert.equal(calls.filter(value => value === 'connectE2EE-cycle').length, 1);
   assert.equal(calls.filter(value => value === 'claim-cycle').length, 1);
   assert.ok(calls.includes('finish:false'));
-  assert.equal(sendGate.isBlocked, false, 'failure releases the initialization gate');
+  assert.equal(sendGate.isBlocked, true, 'failure keeps the fail-closed send gate active');
 });
 
 test('a previously claimed persistent cycle never constructs an E2EE client', async () => {
@@ -120,7 +120,7 @@ test('a previously claimed persistent cycle never constructs an E2EE client', as
   assert.ok(calls.includes('finish:false'));
 });
 
-test('a rejected cycle claim releases the send gate and does not hold a cycle open', async () => {
+test('a rejected cycle claim keeps the send gate closed and does not construct an E2EE client', async () => {
   const sendGate = createOutboundSendGate();
   const calls = [];
   const runner = createE2eeCycleRunner({
@@ -132,6 +132,33 @@ test('a rejected cycle claim releases the send gate and does not hold a cycle op
   });
 
   assert.equal(await runner.start({}), false);
-  assert.equal(sendGate.isBlocked, false);
+  assert.equal(sendGate.isBlocked, true);
   assert.deepEqual(calls, ['pause-campaigns', 'finish:false']);
+});
+
+test('failed initialization blocks both FCA API sends and direct E2EE sends', async () => {
+  const sendGate = createOutboundSendGate();
+  const sent = [];
+  const api = {
+    sendMessage() { sent.push('fca-message'); return Promise.resolve(); },
+    sendMessageMqtt() { sent.push('fca-mqtt'); return Promise.resolve(); },
+  };
+  sendGate.wrapApi(api);
+  const runner = createE2eeCycleRunner({
+    sendGate,
+    pauseCampaigns: async () => {},
+    claimCycle: () => true,
+    createIntegration: () => ({
+      async start() { throw new Error('synthetic only'); },
+      async stop() {},
+    }),
+    finishCampaignCycle: () => true,
+  });
+
+  assert.equal(await runner.start(api), false);
+  await assert.rejects(api.sendMessage('mock'), error => error.code === 'BOT2_E2EE_SEND_PAUSED');
+  await assert.rejects(api.sendMessageMqtt('mock'), error => error.code === 'BOT2_E2EE_SEND_PAUSED');
+  await assert.rejects(sendGate.run(async () => sent.push('e2ee-direct')), error => error.code === 'BOT2_E2EE_SEND_PAUSED');
+  assert.equal(sendGate.isBlocked, true);
+  assert.deepEqual(sent, []);
 });
