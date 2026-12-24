@@ -8,6 +8,7 @@ const privateChatDiagnostics = require('./private-chat-diagnostics.cjs');
 const { createE2eeIntegration, createInboundMessageDeduper } = require('./e2ee-integration.cjs');
 const { createE2eeCycleGuard } = require('./e2ee-cycle-guard.cjs');
 const { createE2eeCycleRunner } = require('./e2ee-cycle-runner.cjs');
+const { createOutboundSendGate } = require('./e2ee-send-gate.cjs');
 
 function prepareFcaRuntimeConfig() {
   const configPath = path.join(process.cwd(), 'fca-config.json');
@@ -236,6 +237,8 @@ let lastReconnectRequest = 0;
 let e2eeIntegration = null;
 const inboundMessageDeduper = createInboundMessageDeduper();
 const e2eeCycleGuard = createE2eeCycleGuard();
+const outboundSendGate = createOutboundSendGate();
+if (process.env.BOT2_E2EE_ENABLED === 'true') outboundSendGate.block();
 
 function sendRemoteCampaignMessage(message, recipientID) {
   const integration = e2eeIntegration;
@@ -243,6 +246,26 @@ function sendRemoteCampaignMessage(message, recipientID) {
     return Promise.reject(new Error('E2EE_NOT_READY'));
   }
   return integration.sendDirectMessage(recipientID, message);
+}
+
+function startPersistentRuntimeTasks(api) {
+  if (!api || api !== botApi || isRestarting || outboundSendGate.isBlocked) return false;
+  if (typeof isBotControlPaused === 'function' && isBotControlPaused()) return false;
+
+  let succeeded = true;
+  try {
+    if (typeof startNmCommand === 'function') startNmCommand(api);
+  } catch {
+    succeeded = false;
+    console.error('[الث] تعذر استئناف قفل الاسم.');
+  }
+  try {
+    resumePersistentCommands(api);
+  } catch {
+    succeeded = false;
+    console.error('[الث] تعذر استئناف بعض المهام الدورية.');
+  }
+  return succeeded;
 }
 
 const privateAdminControlHandler = typeof configurePrivateAdminControl === 'function' ? configurePrivateAdminControl({
@@ -259,15 +282,14 @@ const privateAdminControlHandler = typeof configurePrivateAdminControl === 'func
     } catch {
       try {
         if (botApi && !isRestarting) {
-          startNmCommand(botApi);
-          resumePersistentCommands(botApi);
+          startPersistentRuntimeTasks(botApi);
         }
       } catch {}
       return false;
     }
   },
   onStart: () => {
-    if (!botApi || isRestarting) return false;
+    if (!botApi || isRestarting || outboundSendGate.isBlocked) return false;
     try {
       startNmCommand(botApi);
       resumePersistentCommands(botApi, undefined, { throwOnError: true });
@@ -306,10 +328,12 @@ const e2eeCycleRunner = createE2eeCycleRunner({
   claimCycle: () => e2eeCycleGuard.claim(),
   pauseCampaigns: () => pauseCampaignsForE2eeCycle(),
   finishCampaignCycle: ready => finishCampaignsForE2eeCycle(ready),
+  sendGate: outboundSendGate,
   createIntegration: api => {
     let integration;
     integration = createE2eeIntegration({
       api,
+      sendGate: outboundSendGate,
       onDiagnostic(record) {
         console.error(`[الث] E2EE_DIAG ${JSON.stringify(record)}`);
       },
@@ -354,9 +378,8 @@ const e2eeCycleRunner = createE2eeCycleRunner({
 });
 
 function startE2eeForBot(api) {
-  if (process.env.BOT2_E2EE_ENABLED !== 'true') return false;
-  void e2eeCycleRunner.start(api);
-  return true;
+  if (process.env.BOT2_E2EE_ENABLED !== 'true') return null;
+  return e2eeCycleRunner.start(api);
 }
 
 async function stopE2eeIntegration(integration) {
@@ -786,6 +809,13 @@ function startBot() {
       reconnectAttempts = 0;
       botApi = api;
       mqttSendRecovery.recordSuccess();
+      try {
+        outboundSendGate.wrapApi(api);
+      } catch {
+        console.error('[الث] تعذر تركيب حارس الإرسال؛ لن يبدأ المستمع أو يستأنف أي جدول.');
+        scheduleRestart(5000);
+        return;
+      }
       installDelayedSendMessage(api, {
         onError: handleBotSendError,
         onSuccess: () => mqttSendRecovery.recordSuccess()
@@ -834,24 +864,25 @@ function startBot() {
 
       loadCommands();
 
-      if (typeof isBotControlPaused === 'function' && isBotControlPaused()) {
+      const e2eeAttempt = startE2eeForBot(api);
+      if (e2eeAttempt) {
+        startListening(api);
+        const resumeAfterE2ee = () => {
+          if (isRestarting || botApi !== api) return;
+          if (typeof isBotControlPaused === 'function' && isBotControlPaused()) {
+            console.log('[الث] البوت متوقف مؤقتًا؛ مستمع الخاص جاهز لأوامر الإدارة فقط.');
+            return;
+          }
+          startPersistentRuntimeTasks(api);
+        };
+        Promise.resolve(e2eeAttempt).then(resumeAfterE2ee, resumeAfterE2ee);
+      } else if (typeof isBotControlPaused === 'function' && isBotControlPaused()) {
         console.log('[الث] البوت متوقف مؤقتًا؛ مستمع الخاص جاهز لأوامر الإدارة فقط.');
+        startListening(api);
       } else {
-        try {
-          if (typeof startNmCommand === 'function') startNmCommand(api);
-        } catch {
-          console.error('[الث] تعذر استئناف قفل الاسم.');
-        }
-
-        try {
-          resumePersistentCommands(api);
-        } catch {
-          console.error('[الث] تعذر استئناف بعض المهام الدورية.');
-        }
+        startPersistentRuntimeTasks(api);
+        startListening(api);
       }
-
-      startListening(api);
-      startE2eeForBot(api);
 
       startHeartbeat(api);
 

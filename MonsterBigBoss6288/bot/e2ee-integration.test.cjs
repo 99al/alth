@@ -10,6 +10,7 @@ const {
   safeE2eeErrorClass,
   safeLoadFBClient,
 } = require('./e2ee-integration.cjs');
+const { createOutboundSendGate, SEND_PAUSED_CODE } = require('./e2ee-send-gate.cjs');
 
 function createFakeClientFactory(calls, overrides = {}) {
   let client;
@@ -273,6 +274,43 @@ test('encrypted text replies, reactions, and typing use the E2EE client; other t
   assert.deepEqual(calls.fcaMessages, [['preserve existing cross-thread command', 'other-thread']]);
   await bridge.stop();
   assert.equal(calls.fcaStops, 0);
+});
+
+test('send gate blocks direct E2EE messages, reactions, typing, and remote campaigns during initialization', async () => {
+  const calls = createCalls();
+  const sendGate = createOutboundSendGate();
+  sendGate.block();
+  const api = createFcaApi(calls);
+  const factory = createFakeClientFactory(calls);
+  let eventApi;
+  const bridge = createE2eeIntegration({
+    api,
+    sendGate,
+    deviceStorePath: '/tmp/bot2-e2ee-test-device.json',
+    clientFactory: factory,
+    onMessage: async (_event, secureApi) => { eventApi = secureApi; },
+  });
+
+  await bridge.start();
+  await factory.getClient().listeners.get('e2ee_message')(textEvent);
+  await assert.rejects(eventApi.sendMessage('blocked direct reply', 'group-123'), error => error.code === SEND_PAUSED_CODE);
+  await assert.rejects(eventApi.setMessageReaction('👍', 'e2ee-message-123'), error => error.code === SEND_PAUSED_CODE);
+  await assert.rejects(eventApi.sendTypingIndicator('group-123', true), error => error.code === SEND_PAUSED_CODE);
+  await assert.rejects(bridge.sendDirectMessage('61593671330821', 'blocked campaign'), error => error.code === SEND_PAUSED_CODE);
+  assert.equal(calls.e2eeMessages.length, 0);
+  assert.equal(calls.e2eeReactions.length, 0);
+  assert.equal(calls.e2eeTyping.length, 0);
+  assert.equal(calls.fcaMessages.length, 0);
+
+  sendGate.release();
+  await eventApi.sendMessage('allowed encrypted reply', 'group-123');
+  await bridge.sendDirectMessage('61593671330821', 'allowed encrypted campaign');
+  assert.deepEqual(calls.e2eeMessages, [
+    { threadId: 'group-123', text: 'allowed encrypted reply' },
+    { threadId: '61593671330821', text: 'allowed encrypted campaign' },
+  ]);
+  assert.equal(calls.fcaMessages.length, 0);
+  await bridge.stop();
 });
 
 test('unsupported same-thread attachments never fall back to FCA plaintext', async () => {

@@ -169,7 +169,7 @@ function withOptionalCallback(promise, args) {
   );
 }
 
-function createE2eeMessageApi(api, client, event) {
+function createE2eeMessageApi(api, client, event, sendGate) {
   const eventThreadId = String(event.threadID || '');
   const rawSendMessage = typeof api.sendMessage === 'function'
     ? api.sendMessage.bind(api)
@@ -180,6 +180,11 @@ function createE2eeMessageApi(api, client, event) {
   const rawSendTypingIndicator = typeof api.sendTypingIndicator === 'function'
     ? api.sendTypingIndicator.bind(api)
     : null;
+  function secureSend(operation) {
+    return sendGate && typeof sendGate.run === 'function'
+      ? sendGate.run(operation)
+      : Promise.resolve().then(operation);
+  }
 
   return new Proxy(api, {
     get(target, property, receiver) {
@@ -192,7 +197,7 @@ function createE2eeMessageApi(api, client, event) {
           if (typeof message !== 'string') {
             return Promise.reject(e2eeError('E2EE_UNSUPPORTED_CONTENT'));
           }
-          const result = Promise.resolve().then(() => client.sendMessage({
+          const result = secureSend(() => client.sendMessage({
             threadId: eventThreadId,
             text: message,
           }));
@@ -212,7 +217,7 @@ function createE2eeMessageApi(api, client, event) {
           if (event.isGroup && !event.senderJid) {
             return Promise.reject(e2eeError('E2EE_GROUP_REACTION_SENDER_MISSING'));
           }
-          const result = Promise.resolve().then(() => client.sendReaction({
+          const result = secureSend(() => client.sendReaction({
             threadId: eventThreadId,
             messageId: String(messageId),
             ...(event.senderJid ? { senderJid: event.senderJid } : {}),
@@ -231,7 +236,7 @@ function createE2eeMessageApi(api, client, event) {
           if (typeof client.sendTyping !== 'function') {
             return Promise.reject(e2eeError('E2EE_TYPING_UNAVAILABLE'));
           }
-          const result = Promise.resolve().then(() => client.sendTyping({
+          const result = secureSend(() => client.sendTyping({
             threadId: eventThreadId,
             isTyping: active === true,
           }));
@@ -307,6 +312,7 @@ function createInboundMessageDeduper(options = {}) {
 
 function createE2eeIntegration(options = {}) {
   const api = options.api;
+  const sendGate = options.sendGate || null;
   const onMessage = typeof options.onMessage === 'function' ? options.onMessage : async () => {};
   const onError = typeof options.onError === 'function' ? options.onError : () => {};
   const onDiagnostic = typeof options.onDiagnostic === 'function' ? options.onDiagnostic : () => {};
@@ -365,7 +371,7 @@ function createE2eeIntegration(options = {}) {
     const event = mapE2eeTextMessage(rawMessage);
     if (!event || !client) return false;
     try {
-      await onMessage(event, createE2eeMessageApi(api, client, event), client);
+      await onMessage(event, createE2eeMessageApi(api, client, event, sendGate), client);
       return true;
     } catch {
       reportError('message');
@@ -472,7 +478,9 @@ function createE2eeIntegration(options = {}) {
     if (!/^[1-9]\d{4,23}$/u.test(targetID) || typeof text !== 'string' || !text.trim()) {
       throw new Error('E2EE_INVALID_DIRECT_MESSAGE');
     }
-    return client.sendMessage({ threadId: targetID, text });
+    return sendGate && typeof sendGate.run === 'function'
+      ? sendGate.run(() => client.sendMessage({ threadId: targetID, text }))
+      : client.sendMessage({ threadId: targetID, text });
   }
 
   return Object.freeze({
