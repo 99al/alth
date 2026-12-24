@@ -7,6 +7,7 @@ const {
   createE2eeIntegration,
   createInboundMessageDeduper,
   mapE2eeTextMessage,
+  safeE2eeErrorClass,
   safeLoadFBClient,
 } = require('./e2ee-integration.cjs');
 
@@ -145,6 +146,72 @@ test('start uses one FCA API, disables the second listener, and protects Bot 2 M
   assert.equal(await bridge.stop(), true);
   assert.equal(calls.disconnects, 1);
   assert.equal(calls.fcaStops, 0);
+});
+
+test('E2EE startup diagnostics count internal retries and never include raw error text', async () => {
+  const calls = createCalls();
+  const diagnostics = [];
+  let attemptCount = 0;
+  let client;
+  const factory = options => {
+    client = {
+      controller: {
+        async connectE2EEOnce() {
+          attemptCount += 1;
+          throw Object.assign(new Error('private-cookie=synthetic-secret'), { code: 'ECONNRESET' });
+        },
+      },
+      listeners: new Map(),
+      onEvent(name, callback) { this.listeners.set(name, callback); },
+      async connect() { return { userId: 'synthetic-user-id' }; },
+      async connectE2EE() {
+        let lastError;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await this.controller.connectE2EEOnce();
+            return;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        throw lastError;
+      },
+      async sendMessage() {},
+      async disconnect() { calls.disconnects = (calls.disconnects || 0) + 1; },
+    };
+    assert.equal(options.listenFca, false);
+    return client;
+  };
+  const bridge = createE2eeIntegration({
+    api: createFcaApi(calls),
+    clientFactory: factory,
+    onDiagnostic: record => diagnostics.push(record),
+  });
+
+  await assert.rejects(bridge.start(), /E2EE_START_FAILED/);
+  assert.equal(attemptCount, 3);
+  assert.deepEqual(
+    diagnostics.filter(item => item.event === 'attempt_started').map(({ attempt, recoveryPath }) => [attempt, recoveryPath]),
+    [
+      [1, 'initial'],
+      [2, 'stored_device_id_retry'],
+      [3, 'device_id_cleared_reregister'],
+    ],
+  );
+  assert.deepEqual(
+    diagnostics.filter(item => item.event === 'attempt_failed').map(({ attempt, errorClass }) => [attempt, errorClass]),
+    [[1, 'ECONNRESET'], [2, 'ECONNRESET'], [3, 'ECONNRESET']],
+  );
+  assert.equal(diagnostics.at(-1).event, 'initialization_failed');
+  assert.equal(JSON.stringify(diagnostics).includes('synthetic-secret'), false);
+  assert.equal(JSON.stringify(diagnostics).includes('private-cookie'), false);
+  assert.equal(client.controller.connectE2EEOnce.name, 'connectE2EEOnce');
+});
+
+test('safe E2EE error classes keep unknown messages and unapproved codes private', () => {
+  assert.equal(safeE2eeErrorClass(Object.assign(new Error('Unexpected server response: 403 body=secret'), { code: 'PRIVATE_VALUE' })), 'http_403');
+  assert.equal(safeE2eeErrorClass(Object.assign(new Error('cookie=synthetic-secret'), { code: 'PRIVATE_VALUE' })), 'Error');
+  assert.equal(safeE2eeErrorClass(Object.assign(new Error('hidden'), { code: 'ECONNRESET' })), 'ECONNRESET');
 });
 
 test('remote direct sends require a ready E2EE client and never fall back to FCA', async () => {

@@ -310,6 +310,9 @@ const e2eeCycleRunner = createE2eeCycleRunner({
     let integration;
     integration = createE2eeIntegration({
       api,
+      onDiagnostic(record) {
+        console.error(`[الث] E2EE_DIAG ${JSON.stringify(record)}`);
+      },
       onError(stage) {
         if (stage === 'start') {
           console.error('[الث] تعذر تشغيل قناة E2EE؛ يستمر مستمع FCA دون تغيير.');

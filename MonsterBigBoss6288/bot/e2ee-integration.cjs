@@ -59,6 +59,101 @@ function e2eeError(code) {
   return error;
 }
 
+const SAFE_E2EE_ERROR_CODES = new Set([
+  'E2EE_CLIENT_UNAVAILABLE', 'E2EE_FBCLIENT_EXPORT_MISSING', 'E2EE_START_FAILED',
+  'E2EE_CONNECTION_USER_ID_MISSING', 'ECONNRESET', 'ETIMEDOUT', 'ESOCKETTIMEDOUT',
+  'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'EPIPE', 'ECONNABORTED',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_NETWORK', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+]);
+const SAFE_E2EE_ERROR_NAMES = new Set([
+  'Error', 'TypeError', 'RangeError', 'AbortError', 'TimeoutError', 'FetchError',
+  'WebSocketError', 'AggregateError',
+]);
+
+function safeE2eeErrorClass(error) {
+  const code = error && typeof error.code === 'string' ? error.code : '';
+  if (SAFE_E2EE_ERROR_CODES.has(code)) return code;
+
+  const message = error && typeof error.message === 'string' ? error.message : '';
+  if (/unexpected server response\s*:?\s*\d{3}/iu.test(message)) {
+    const status = message.match(/unexpected server response\s*:?\s*(\d{3})/iu)?.[1];
+    return status ? `http_${status}` : 'http_error';
+  }
+  if (/fetch failed/iu.test(message)) return 'network_fetch_failed';
+  if (/socket hang up|connection reset|socket closed/iu.test(message)) return 'network_connection_interrupted';
+  if (/timed?\s*out|timeout/iu.test(message)) return 'network_timeout';
+  if (/certificate|tls handshake/iu.test(message)) return 'tls_certificate_or_handshake_error';
+
+  const name = error && typeof error.name === 'string' ? error.name : '';
+  return SAFE_E2EE_ERROR_NAMES.has(name) ? name : 'unknown';
+}
+
+function emitSafeE2eeDiagnostic(onDiagnostic, record) {
+  try {
+    onDiagnostic(Object.freeze(record));
+  } catch {}
+}
+
+function instrumentE2eeAttemptDiagnostics(client, onDiagnostic) {
+  const controller = client && client.controller;
+  const original = controller && controller.connectE2EEOnce;
+  if (!controller || typeof original !== 'function') {
+    emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_tracking_unavailable' });
+    return () => 0;
+  }
+
+  let attempts = 0;
+  const wrapped = function (...args) {
+    attempts += 1;
+    const attempt = attempts;
+    const recoveryPath = attempt === 1
+      ? 'initial'
+      : attempt === 2
+        ? 'stored_device_id_retry'
+        : attempt === 3
+          ? 'device_id_cleared_reregister'
+          : 'additional_attempt';
+    emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_started', attempt, recoveryPath });
+    return Promise.resolve()
+      .then(() => original.apply(this, args))
+      .then(
+        result => {
+          emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_succeeded', attempt, recoveryPath });
+          return result;
+        },
+        error => {
+          emitSafeE2eeDiagnostic(onDiagnostic, {
+            event: 'attempt_failed',
+            attempt,
+            recoveryPath,
+            errorClass: safeE2eeErrorClass(error),
+          });
+          throw error;
+        },
+      );
+  };
+
+  try {
+    controller.connectE2EEOnce = wrapped;
+  } catch {
+    emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_tracking_unavailable' });
+    return () => 0;
+  }
+  if (controller.connectE2EEOnce !== wrapped) {
+    emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_tracking_unavailable' });
+    return () => 0;
+  }
+
+  return () => {
+    try {
+      if (controller.connectE2EEOnce === wrapped) controller.connectE2EEOnce = original;
+    } catch {}
+    emitSafeE2eeDiagnostic(onDiagnostic, { event: 'attempt_count', attempts });
+    return attempts;
+  };
+}
+
 function withOptionalCallback(promise, args) {
   const callback = args.find(value => typeof value === 'function');
   if (typeof callback !== 'function') return promise;
@@ -214,6 +309,7 @@ function createE2eeIntegration(options = {}) {
   const api = options.api;
   const onMessage = typeof options.onMessage === 'function' ? options.onMessage : async () => {};
   const onError = typeof options.onError === 'function' ? options.onError : () => {};
+  const onDiagnostic = typeof options.onDiagnostic === 'function' ? options.onDiagnostic : () => {};
   const deviceStorePath = options.deviceStorePath || DEFAULT_DEVICE_STORE_PATH;
   const clientFactory = typeof options.clientFactory === 'function'
     ? options.clientFactory
@@ -239,6 +335,10 @@ function createE2eeIntegration(options = {}) {
     try {
       onError(stage);
     } catch {}
+  }
+
+  function diagnostic(record) {
+    emitSafeE2eeDiagnostic(onDiagnostic, record);
   }
 
   async function disconnectClient(targetClient) {
@@ -279,8 +379,15 @@ function createE2eeIntegration(options = {}) {
     stopped = false;
 
     startPromise = (async () => {
+      diagnostic({ event: 'stage_started', stage: 'client_creation' });
       const borrowedApi = createBorrowedFcaApi(api);
-      const activeClient = clientFactory({ fcaApi: borrowedApi, listenFca: false });
+      let activeClient;
+      try {
+        activeClient = clientFactory({ fcaApi: borrowedApi, listenFca: false });
+      } catch (error) {
+        diagnostic({ event: 'stage_failed', stage: 'client_creation', errorClass: safeE2eeErrorClass(error) });
+        throw error;
+      }
       if (
         !activeClient ||
         typeof activeClient.onEvent !== 'function' ||
@@ -289,16 +396,42 @@ function createE2eeIntegration(options = {}) {
         typeof activeClient.disconnect !== 'function' ||
         typeof activeClient.sendMessage !== 'function'
       ) {
+        diagnostic({ event: 'stage_failed', stage: 'client_api_validation', errorClass: 'incompatible_client_api' });
         throw new TypeError('Incompatible FBClient API');
       }
       client = activeClient;
-      activeClient.onEvent('error', () => reportError('client'));
+      diagnostic({ event: 'stage_succeeded', stage: 'client_creation' });
+      activeClient.onEvent('error', event => {
+        reportError('client');
+        diagnostic({ event: 'client_error_event', errorClass: safeE2eeErrorClass(event) });
+      });
       activeClient.onEvent('e2ee_message', dispatchMessage);
 
-      const connection = await activeClient.connect();
+      diagnostic({ event: 'stage_started', stage: 'fca_bridge_connect' });
+      let connection;
+      try {
+        connection = await activeClient.connect();
+        diagnostic({ event: 'stage_succeeded', stage: 'fca_bridge_connect' });
+      } catch (error) {
+        diagnostic({ event: 'stage_failed', stage: 'fca_bridge_connect', errorClass: safeE2eeErrorClass(error) });
+        throw error;
+      }
       const userId = String(connection && connection.userId || '');
-      if (!userId) throw new Error('E2EE_CONNECTION_USER_ID_MISSING');
-      await activeClient.connectE2EE(deviceStorePath, userId);
+      if (!userId) {
+        diagnostic({ event: 'stage_failed', stage: 'fca_bridge_identity', errorClass: 'E2EE_CONNECTION_USER_ID_MISSING' });
+        throw new Error('E2EE_CONNECTION_USER_ID_MISSING');
+      }
+      const stopAttemptDiagnostics = instrumentE2eeAttemptDiagnostics(activeClient, diagnostic);
+      diagnostic({ event: 'stage_started', stage: 'e2ee_connect' });
+      try {
+        await activeClient.connectE2EE(deviceStorePath, userId);
+        diagnostic({ event: 'stage_succeeded', stage: 'e2ee_connect' });
+      } catch (error) {
+        diagnostic({ event: 'stage_failed', stage: 'e2ee_connect', errorClass: safeE2eeErrorClass(error) });
+        throw error;
+      } finally {
+        stopAttemptDiagnostics();
+      }
       started = true;
       if (stopped) {
         await disconnectClient(activeClient);
@@ -309,7 +442,8 @@ function createE2eeIntegration(options = {}) {
 
     try {
       return await startPromise;
-    } catch {
+    } catch (error) {
+      diagnostic({ event: 'initialization_failed', errorClass: safeE2eeErrorClass(error) });
       reportError('start');
       if (client) await disconnectClient(client);
       throw new Error('E2EE_START_FAILED');
@@ -354,5 +488,6 @@ module.exports = {
   createE2eeIntegration,
   createInboundMessageDeduper,
   mapE2eeTextMessage,
+  safeE2eeErrorClass,
   safeLoadFBClient,
 };

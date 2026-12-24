@@ -348,12 +348,14 @@ test('unhandled rejection logging never formats or emits the rejection reason', 
   assert.doesNotMatch(handler, /\breason\b|\.message\b|\.stack\b|JSON\.stringify|String\s*\(/);
   assert.doesNotMatch(indexSource, /JSON\.stringify\(err\)|\$\{body\}|\$\{ctx\.lastSeqId\}/);
 
+  const safeE2eeDiagnosticCall = 'console.error(`[الث] E2EE_DIAG ${JSON.stringify(record)}`);';
+  assert.ok(indexSource.includes(safeE2eeDiagnosticCall));
   const errorLogCalls = indexSource.matchAll(/console\.(?:error|warn)\([\s\S]*?\);/g);
   for (const call of errorLogCalls) {
-    assert.match(
-      call[0],
-      /^console\.(?:error|warn)\(\s*'[^'\n]*'\s*\);$/,
-      'error and warning logs contain only a fixed string, not an error object',
+    const isFixedLog = /^console\.(?:error|warn)\(\s*'[^'\n]*'\s*\);$/u.test(call[0]);
+    assert.ok(
+      isFixedLog || call[0] === safeE2eeDiagnosticCall,
+      'error logs contain fixed text or the explicitly sanitized E2EE diagnostic record',
     );
   }
 });
