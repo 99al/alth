@@ -73,7 +73,16 @@ function parseState(raw) {
   const admins = new Set(value.admins);
   const revoked = new Set(value.revoked);
   for (const id of revoked) admins.delete(id);
-  return { admins, revoked };
+  const sourceRev = typeof value.sourceRev === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value.sourceRev) ? value.sourceRev : null;
+  return { admins, revoked, sourceRev };
+}
+function readDashboardAdmins(env) {
+  if (typeof env.BOT_ADMINS_JSON !== 'string' || !env.BOT_ADMINS_JSON.trim()) return null;
+  let config;
+  try { config = JSON.parse(env.BOT_ADMINS_JSON); } catch { return null; }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !Array.isArray(config.admins) || !config.admins.length || config.admins.some(id => !validId(id))) return null;
+  if (typeof config.rev !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(config.rev)) return null;
+  return { admins: [...new Set(config.admins)], rev: config.rev };
 }
 
 function shouldMigrateFourthLegacyState(state, configPath, env) {
@@ -85,17 +94,31 @@ function shouldMigrateFourthLegacyState(state, configPath, env) {
   return seed.length === 1 && seed[0] === FOURTH_CURRENT_ADMIN;
 }
 
+function applyDashboardAdmins(file, state, dashboard) {
+  if (state && state.sourceRev === dashboard.rev) return state.admins;
+  const next = { admins: [...dashboard.admins], revoked: [], sourceRev: dashboard.rev };
+  writeJsonAtomic(file, next);
+  return new Set(next.admins);
+}
 function load(configPath = DEFAULT_CONFIG, env = process.env) {
   const file = statePath(env);
   try {
-    if (env.NODE_ENV === 'test' && !hasExplicitStatePath(env)) return new Set(readSeed(configPath));
+    if (env.NODE_ENV === 'test' && !hasExplicitStatePath(env)) {
+      const dashboard = readDashboardAdmins(env);
+      if (dashboard) return new Set(dashboard.admins);
+      return new Set(readSeed(configPath));
+    }
     let stat;
     try { stat = fs.lstatSync(file); }
     catch (error) {
       if (error && error.code === 'ENOENT') stat = null;
       else throw error;
     }
+    const dashboard = readDashboardAdmins(env);
     if (!stat) {
+      if (dashboard) {
+        try { return applyDashboardAdmins(file, null, dashboard); } catch { return new Set(dashboard.admins); }
+      }
       const admins = new Set(readSeed(configPath));
       const state = { admins: [...admins], revoked: [] };
       try { writeJsonAtomic(file, state); } catch { return new Set(); }
@@ -103,6 +126,9 @@ function load(configPath = DEFAULT_CONFIG, env = process.env) {
     }
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('INVALID_ADMIN_STATE_PATH');
     const state = parseState(fs.readFileSync(file, 'utf8'));
+    if (dashboard) {
+      try { return applyDashboardAdmins(file, state, dashboard); } catch { return state.admins; }
+    }
     if (shouldMigrateFourthLegacyState(state, configPath, env)) {
       const migrated = { admins: [FOURTH_CURRENT_ADMIN], revoked: [] };
       writeJsonAtomic(file, migrated);
@@ -127,7 +153,10 @@ function change(operation, target, configPath = DEFAULT_CONFIG, env = process.en
       else throw error;
     }
     if (!stat) {
-      current = { admins: new Set(readSeed(configPath)), revoked: new Set() };
+      const dashboardSeed = readDashboardAdmins(env);
+      current = dashboardSeed
+        ? { admins: new Set(dashboardSeed.admins), revoked: new Set(), sourceRev: dashboardSeed.rev }
+        : { admins: new Set(readSeed(configPath)), revoked: new Set(), sourceRev: null };
     } else {
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('INVALID_ADMIN_STATE_PATH');
       current = parseState(fs.readFileSync(file, 'utf8'));
@@ -141,7 +170,7 @@ function change(operation, target, configPath = DEFAULT_CONFIG, env = process.en
     if (current.admins.size <= 1) return { ok: false, reason: 'last' };
     current.admins.delete(target); current.revoked.add(target);
   }
-  try { writeJsonAtomic(file, { admins: [...current.admins], revoked: [...current.revoked] }); return { ok: true, changed: true }; }
+  try { writeJsonAtomic(file, current.sourceRev ? { admins: [...current.admins], revoked: [...current.revoked], sourceRev: current.sourceRev } : { admins: [...current.admins], revoked: [...current.revoked] }); return { ok: true, changed: true }; }
   catch { return { ok: false, reason: 'storage' }; }
 }
 
